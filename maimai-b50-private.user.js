@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         maimai DX B50 直觀檢視器 (Private)
 // @namespace    local.maimai.b50.private
-// @version      1.4.0
-// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50（含歌曲封面）、定數顯示、DXRating 配置標籤/別名/譜面詳情、名牌板與統計、香港/全球機舖地圖，並適配手機橫/直向螢幕。
+// @version      1.5.0
+// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50（含歌曲封面）、定數顯示、DXRating 配置標籤/別名/譜面詳情、名牌板與統計、機舖地圖；開啟時自動修正手機 480px 縮小視窗，打直單手都睇得好清楚。
 // @match        https://maimaidx.jp/maimai-mobile/*
 // @match        https://maimaidx-eng.com/maimai-mobile/*
 // @grant        none
@@ -2263,12 +2263,12 @@
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 10px 16px;
+      padding: 11px 18px;
       border-radius: 999px;
       border: 1px solid rgba(148, 163, 184, 0.35);
       background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
       color: #f8fafc;
-      font-size: 14px;
+      font-size: 15.5px;
       font-weight: 700;
       letter-spacing: 0.02em;
       cursor: pointer;
@@ -2822,6 +2822,7 @@
       display: none;
     }
     .toast.show { display: block; }
+    .p-lbl { display: none; }
     /* 手機橫向 / 窄高視窗（iPhone 橫屏等）與直屏統一啟用緊湊全屏 + 安全區域避開動態島 */
     @media (max-width: 960px), (max-height: 540px) {
       .col-wide { display: none; }
@@ -2844,47 +2845,49 @@
         border: none;
       }
       .header {
-        padding: max(6px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 6px max(12px, env(safe-area-inset-left, 0px));
+        padding: max(8px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
         gap: 6px;
         flex-wrap: nowrap;
       }
       .header-rt { display: inline-flex; }
       .header .meta { display: none; }
-      .title { font-size: 14px; }
+      .title { font-size: 15px; }
       .lbl-full { display: none; }
       .lbl-short { display: inline; }
-      .btn-settings { display: inline-flex; padding: 5px 8px; }
-      .header .btn { padding: 5px 9px; font-size: 11.5px; }
-      .btn-close { width: 28px; height: 28px; font-size: 16px; }
+      .btn-settings { display: inline-flex; padding: 6px 9px; }
+      .header .btn { padding: 6px 10px; font-size: 12px; }
+      .btn-close { width: 32px; height: 32px; font-size: 18px; }
       .header-selects { display: none; width: 100%; order: 3; }
       .modal.settings-open .header { flex-wrap: wrap; }
-      .modal.settings-open .header-selects { display: flex; padding-top: 4px; }
+      .modal.settings-open .header-selects { display: flex; padding-top: 6px; }
       .db-bar {
         display: none;
-        padding: 7px max(12px, env(safe-area-inset-right, 0px)) 7px max(12px, env(safe-area-inset-left, 0px));
-        font-size: 11px;
+        padding: 8px max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px));
+        font-size: 12px;
       }
       .modal.settings-open .db-bar { display: flex; }
       .body {
-        padding: 8px max(12px, env(safe-area-inset-right, 0px)) max(14px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+        padding: 9px max(12px, env(safe-area-inset-right, 0px)) max(16px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
         -webkit-overflow-scrolling: touch;
       }
-      .stats-grid { gap: 6px; margin-bottom: 8px; }
-      .stat-card { padding: 7px 9px; border-radius: 9px; }
-      .stat-val { font-size: 17px; }
-      .stat-label { font-size: 10px; margin-bottom: 1px; }
+      .stats-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; margin-bottom: 9px; }
+      .stat-card { padding: 8px 9px; border-radius: 10px; }
+      .stat-val { font-size: 18px; }
+      .stat-label { font-size: 10.5px; margin-bottom: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .stat-sub { font-size: 10px; }
-      .toolbar { gap: 6px; margin-bottom: 8px; }
+      .toolbar { gap: 7px; margin-bottom: 9px; }
       .tabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; width: 100%; padding-bottom: 2px; }
       .tabs::-webkit-scrollbar { display: none; }
-      .tab { flex-shrink: 0; padding: 5px 10px; font-size: 11.5px; }
+      .tab { flex-shrink: 0; padding: 6px 12px; font-size: 12.5px; }
       .subtabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
       .subtabs::-webkit-scrollbar { display: none; }
-      .subtab { flex-shrink: 0; }
-      .section-head { margin: 8px 0 6px; }
-      .section-title { font-size: 12.5px; }
-      .section-sub { font-size: 11px; }
-      .detail-card { padding: 12px 14px 16px; max-height: 92dvh; }
+      .subtab { flex-shrink: 0; padding: 6px 12px; font-size: 12.5px; }
+      .section-head { margin: 10px 0 7px; }
+      .section-title { font-size: 13.5px; }
+      .section-sub { font-size: 11.5px; }
+      .detail-card { padding: 14px 15px 18px; max-height: 92dvh; }
+      .plate-card table th:first-child,
+      .plate-card table td:first-child { position: sticky; left: 0; background: #1e293b; z-index: 2; }
     }
     @media (max-height: 540px) and (orientation: landscape) {
       /* 橫屏手機動態島／圓角額外留白，即使系統回傳 0 inset 都唔會貼邊 */
@@ -2892,7 +2895,8 @@
         padding-left: max(16px, env(safe-area-inset-left, 0px));
         padding-right: max(16px, env(safe-area-inset-right, 0px));
       }
-      .stats-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .header { padding-top: max(6px, env(safe-area-inset-top, 0px)); padding-bottom: 6px; }
+      .stat-val { font-size: 17px; }
       .cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
       .arcades-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .song-card { padding: 6px 8px; gap: 8px; }
@@ -2901,9 +2905,99 @@
       .plate-card table th, .plate-card table td { padding: 4px 5px; font-size: 11px; }
     }
     @media (max-width: 640px) and (orientation: portrait) {
-      .cards-grid, .arcades-grid { grid-template-columns: 1fr; }
+      /* 直屏：防 iOS 自動放大 (16px inputs) + 大字高可讀卡片與零橫向滾動堆疊表格 */
+      select, input[type="text"], textarea { font-size: 16px; padding: 7px 10px; }
+      .filters { width: 100%; }
+      #inp-search, #inp-arcade-search { flex: 1 1 140px; width: auto !important; min-width: 120px; }
+      .filters .btn { padding: 8px 11px; font-size: 13px; }
+      .cards-grid, .arcades-grid { grid-template-columns: 1fr; gap: 9px; }
+      .song-card { padding: 10px 11px; gap: 11px; align-items: center; }
+      .cover-wrap { flex: 0 0 64px; width: 64px; height: 64px; }
+      .card-rank { font-size: 12.5px; }
+      .badge { font-size: 10.5px; padding: 1.5px 5px; }
+      .card-name {
+        font-size: 15px;
+        line-height: 1.28;
+        white-space: normal;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+      }
+      .tag-pill { font-size: 10.5px; padding: 1px 6px; }
+      .card-achv { font-size: 13.5px; }
+      .card-rank-title { font-size: 11.5px; }
+      .card-rt { font-size: 20px; }
+      .card-lv { font-size: 11.5px; }
+      .suggest-target-row { font-size: 13px; padding: 5px 9px; margin-top: 4px; }
+      .stat-val { font-size: 19px; }
+      .stat-label { font-size: 11px; }
+      .stat-sub { font-size: 10.5px; }
+      .arcade-name { font-size: 15px; }
+      .arcade-addr { font-size: 12.5px; }
+      .arcade-link { padding: 7px 11px; font-size: 12.5px; }
+      .detail-title { font-size: 17px; }
       .note-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       .detail-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .export-row .btn { padding: 8px 11px; font-size: 12.5px; }
+
+      /* 直屏表格模式自動轉成清晰多行列表，唔再向右截斷 */
+      .p-lbl { display: inline; }
+      table.b50-tbl, table.b50-tbl tbody { display: block; width: 100%; }
+      table.b50-tbl thead { display: none; }
+      table.b50-tbl tr {
+        display: grid;
+        grid-template-columns: 28px minmax(0, 1fr) auto;
+        grid-template-areas:
+          "rank song rt"
+          "meta meta score";
+        align-items: center;
+        gap: 4px 8px;
+        padding: 9px 10px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+      }
+      table.b50-tbl.is-suggest tr {
+        grid-template-columns: 28px minmax(0, 1fr) auto auto;
+        grid-template-areas:
+          "rank song song rt"
+          "meta meta score score"
+          "target target delta cost";
+        gap: 4px 6px;
+      }
+      table.b50-tbl td { display: block; border: none; padding: 0; width: auto !important; max-width: none !important; text-align: left; }
+      table.b50-tbl td.col-wide { display: none; }
+      table.b50-tbl td.td-rank { grid-area: rank; font-size: 13px; font-weight: 800; color: #94a3b8; text-align: center; }
+      table.b50-tbl td.td-song { grid-area: song; min-width: 0; }
+      table.b50-tbl .tbl-cover-wrap { flex: 0 0 28px; width: 28px; height: 28px; }
+      table.b50-tbl .tbl-song-btn { font-size: 14px; font-weight: 700; }
+      table.b50-tbl td.td-rt { grid-area: rt; font-size: 17px; font-weight: 900; text-align: right; }
+      table.b50-tbl td.td-meta { grid-area: meta; font-size: 12px; }
+      table.b50-tbl td.td-score { grid-area: score; font-size: 13px; font-weight: 700; text-align: right; }
+      table.b50-tbl .tbl-score-sub { display: inline-flex; margin-left: 5px; font-size: 11px; margin-top: 0; }
+      table.b50-tbl td.td-target {
+        grid-area: target;
+        font-size: 12.5px;
+        text-align: left;
+        background: rgba(16, 185, 129, 0.14);
+        border-radius: 6px 0 0 6px;
+        padding: 4px 4px 4px 8px;
+      }
+      table.b50-tbl td.td-delta {
+        grid-area: delta;
+        font-size: 12.5px;
+        text-align: right;
+        background: rgba(16, 185, 129, 0.14);
+        padding: 4px 6px;
+      }
+      table.b50-tbl td.td-cost {
+        grid-area: cost;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: #e2e8f0;
+        text-align: right;
+        background: rgba(16, 185, 129, 0.14);
+        border-radius: 0 6px 6px 0;
+        padding: 4px 8px 4px 4px;
+      }
     }
   `;
 
@@ -3402,6 +3496,7 @@
   async function runFriendFetch(friend, force = false) {
     if (!friend || !friend.idx || state.loading) return;
     state.open = true;
+    applyModalViewport();
     $backdrop.classList.add('open');
     state.mode = 'friend';
     state.selectedFriend = friend;
@@ -3769,29 +3864,29 @@
           : '';
         const extra = isSuggest
           ? `<td class="num col-wide" style="color:#7dd3fc;font-weight:700">${esc(r.target.name)}</td>
-             <td class="num col-compact" style="color:#7dd3fc;font-weight:800" title="${esc(r.target.name)}">${esc(shortTarget)}</td>
-             <td class="num" style="color:#4ade80;font-weight:800">+${r.target.delta}</td>
+             <td class="num col-compact td-target" style="color:#7dd3fc;font-weight:800" title="${esc(r.target.name)}"><span class="p-lbl">→ </span>${esc(shortTarget)}</td>
+             <td class="num td-delta" style="color:#4ade80;font-weight:800">+${r.target.delta}<span class="p-lbl"> R</span></td>
              <td class="num col-wide">${wideCost}</td>
-             <td class="num col-compact" title="${wideCost}">${compactCost}</td>`
+             <td class="num col-compact td-cost" title="${wideCost}">${compactCost}</td>`
           : `<td class="num col-wide">${r.version >= 0 ? esc(getVersionName(r.version)) : '?'}</td>`;
         return `<tr>
-          <td class="num">${r.rankNo || i + 1}</td>
-          <td class="name-col" title="${esc(r.songName)}"><div class="tbl-song-cell">${renderCoverHtml(r, true)}<button type="button" class="tbl-song-btn" data-detail-key="${esc(recKey)}">${esc(r.songName)}</button></div></td>
+          <td class="num td-rank">${r.rankNo || i + 1}</td>
+          <td class="name-col td-song" title="${esc(r.songName)}"><div class="tbl-song-cell">${renderCoverHtml(r, true)}<button type="button" class="tbl-song-btn" data-detail-key="${esc(recKey)}">${esc(r.songName)}</button></div></td>
           <td class="col-wide">${ctBadge}</td>
           <td class="col-wide" style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</td>
           <td class="num col-wide">${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</td>
-          <td class="col-compact"><span class="tbl-meta-line">${ctBadge}<span style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</span><span>${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</span></span></td>
+          <td class="col-compact td-meta"><span class="tbl-meta-line">${ctBadge}<span style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</span><span>${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</span></span></td>
           <td class="num col-wide">${r.achievement.toFixed(4)}%</td>
           <td class="col-wide">${esc(r.rankTitle)}</td>
           <td class="col-wide">${fcapBadge}</td>
-          <td class="num col-compact"><div>${r.achievement.toFixed(isSuggest ? 2 : 4)}%</div><div class="tbl-score-sub"><span>${esc(r.rankTitle)}</span>${compactFcap}</div></td>
-          <td class="num" style="color:#7dd3fc;font-weight:800">${r.intRating}${r.apBonus ? '<span class="col-wide"> (+1)</span><span class="col-compact" style="color:#fde047;font-size:9px">+1</span>' : ''}</td>
+          <td class="num col-compact td-score"><div>${r.achievement.toFixed(isSuggest ? 2 : 4)}%</div><div class="tbl-score-sub"><span>${esc(r.rankTitle)}</span>${compactFcap}</div></td>
+          <td class="num td-rt" style="color:#7dd3fc;font-weight:800">${r.intRating}${r.apBonus ? '<span class="col-wide"> (+1)</span><span class="col-compact" style="color:#fde047;font-size:9px">+1</span>' : ''}</td>
           ${extra}
         </tr>`;
       })
       .join('');
 
-    return `<div class="table-wrap"><table class="b50-tbl">
+    return `<div class="table-wrap"><table class="b50-tbl${isSuggest ? ' is-suggest' : ''}">
       <thead><tr>
         <th class="num">#</th>
         <th>歌曲</th>
@@ -4938,13 +5033,90 @@
     }
   }
 
+  // SEGA maimai-NET 喺手機會強制設 width=480, initial-scale=w/480（iPhone 直屏會縮到 ~0.81x 超細字）。
+  // 開啟檢視器時暫時轉返原生 width=device-width, initial-scale=1.0, viewport-fit=cover，關閉時完整還原。
+  const MOBILE_VIEWPORT_CONTENT = 'width=device-width,initial-scale=1.0,user-scalable=yes,viewport-fit=cover';
+  let viewportOverrideActive = false;
+  let originalViewportContent = null;
+  let createdViewportMeta = false;
+  let originalBodyOverflow = null;
+  let viewportGuardTimer = null;
+
+  function shouldOverrideViewport(currentContent) {
+    const hasFixedWidth = /(?:^|,)\s*width\s*=\s*\d+/i.test(currentContent || '');
+    const minScreenSide = Math.min(window.screen?.width || 9999, window.screen?.height || 9999);
+    return hasFixedWidth || minScreenSide <= 600;
+  }
+
+  function applyModalViewport() {
+    let vpMeta = document.querySelector ? document.querySelector('meta[name="viewport"]') : null;
+    const currentContent = vpMeta ? vpMeta.getAttribute('content') || '' : '';
+    if (!viewportOverrideActive) {
+      if (!shouldOverrideViewport(currentContent)) return;
+      viewportOverrideActive = true;
+      originalBodyOverflow = document.body?.style ? document.body.style.overflow || '' : '';
+      if (document.body?.style) document.body.style.overflow = 'hidden';
+      if (vpMeta) {
+        originalViewportContent = currentContent;
+        createdViewportMeta = false;
+      } else if (document.head && document.createElement) {
+        vpMeta = document.createElement('meta');
+        vpMeta.setAttribute('name', 'viewport');
+        document.head.appendChild(vpMeta);
+        originalViewportContent = null;
+        createdViewportMeta = true;
+      }
+    }
+    if (vpMeta && vpMeta.getAttribute('content') !== MOBILE_VIEWPORT_CONTENT) {
+      vpMeta.setAttribute('content', MOBILE_VIEWPORT_CONTENT);
+    }
+  }
+
+  function restoreModalViewport() {
+    if (viewportGuardTimer) {
+      clearTimeout(viewportGuardTimer);
+      viewportGuardTimer = null;
+    }
+    if (!viewportOverrideActive) return;
+    const vpMeta = document.querySelector ? document.querySelector('meta[name="viewport"]') : null;
+    if (vpMeta) {
+      if (createdViewportMeta && vpMeta.remove) {
+        vpMeta.remove();
+      } else if (originalViewportContent !== null) {
+        vpMeta.setAttribute('content', originalViewportContent);
+      }
+    }
+    if (document.body?.style && originalBodyOverflow !== null) {
+      document.body.style.overflow = originalBodyOverflow;
+    }
+    viewportOverrideActive = false;
+    originalViewportContent = null;
+    createdViewportMeta = false;
+    originalBodyOverflow = null;
+  }
+
+  const onViewportChange = () => {
+    if (!state.open || !viewportOverrideActive) return;
+    if (viewportGuardTimer) clearTimeout(viewportGuardTimer);
+    viewportGuardTimer = setTimeout(() => {
+      viewportGuardTimer = null;
+      if (state.open) applyModalViewport();
+    }, 60);
+  };
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('orientationchange', onViewportChange);
+  }
+
   async function toggleModal(open) {
     state.open = open;
     $backdrop.classList.toggle('open', open);
     if (!open) {
       closeDetailModal();
+      restoreModalViewport();
       return;
     }
+    applyModalViewport();
     render();
     // 如果有快取但記憶體未有完整 ratingData（例如重新整理頁面後第一次打開）
     if (state.rawRecords.length && (!state.ratingData || !state.ratingData.newRecords)) {
