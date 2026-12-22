@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         maimai DX B50 直觀檢視器 (Private)
 // @namespace    local.maimai.b50.private
-// @version      1.1.0
-// @description  直接喺 maimai DX NET 頁面入面一鍵擷取成績並即時檢視 B50（支援 magic.json → DXRating v1 API → otoge-db 自動備援），所有成績資料只會留喺你嘅瀏覽器本地。
+// @version      1.2.0
+// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50（含歌曲封面）、頁面 LEVEL 自動轉譜面定數，支援 magic.json → DXRating v1 → otoge-db 自動備援。
 // @match        https://maimaidx.jp/maimai-mobile/*
 // @match        https://maimaidx-eng.com/maimai-mobile/*
 // @grant        none
@@ -70,6 +70,17 @@
   const RATING_TARGET_PATH = '/maimai-mobile/home/ratingTargetMusic/';
   const MUSIC_VERSION_PATH = '/maimai-mobile/record/musicVersion/';
   const HOME_PATH = '/maimai-mobile/home/';
+  const FRIEND_LIST_PATH = '/maimai-mobile/friend/';
+  const FRIEND_SCORE_URLS = [
+    [Difficulty.ReMASTER, '/maimai-mobile/friend/friendGenreVs/battleStart/?scoreType=2&genre=99&diff=4&idx='],
+    [Difficulty.MASTER, '/maimai-mobile/friend/friendGenreVs/battleStart/?scoreType=2&genre=99&diff=3&idx='],
+    [Difficulty.EXPERT, '/maimai-mobile/friend/friendGenreVs/battleStart/?scoreType=2&genre=99&diff=2&idx='],
+    [Difficulty.ADVANCED, '/maimai-mobile/friend/friendGenreVs/battleStart/?scoreType=2&genre=99&diff=1&idx='],
+    [Difficulty.BASIC, '/maimai-mobile/friend/friendGenreVs/battleStart/?scoreType=2&genre=99&diff=0&idx='],
+  ];
+  const JACKET_PNG_BASE = 'https://otoge-db.net/maimai/jacket/';
+  const JACKET_WEBP_BASE = 'https://reiwa.f5.si/jackets/maimai/';
+  const DXR_COVER_BASE = 'https://shama.dxrating.net/images/cover/v2/';
 
   const GameVersion = {
     BUDDiES: 21,
@@ -539,6 +550,7 @@
             name,
             dx,
             lv: [0, 0, 0, 0, 0],
+            dxrImg: song.imageName || null,
             _baseDebut: -1,
             _allRemoved: true,
           };
@@ -579,7 +591,9 @@
       if (debut < 0 || entry._allRemoved) continue;
       // 若冇 Re:MASTER 就裁到 4 格，減少 localStorage 空間
       const lv = entry.lv[4] === 0 ? entry.lv.slice(0, 4) : entry.lv;
-      songs.push({ debut, genre: entry.genre, name: entry.name, dx: entry.dx, lv });
+      const out = { debut, genre: entry.genre, name: entry.name, dx: entry.dx, lv };
+      if (entry.dxrImg) out.dxrImg = entry.dxrImg;
+      songs.push(out);
     }
     return {
       songs,
@@ -599,6 +613,7 @@
       if (debut < 0) continue;
       const name = normalizeSongName(item.title);
       const genre = item.catcode || '';
+      const ico = item.image_url ? String(item.image_url).replace(/\.[a-z0-9]+$/i, '') : null;
 
       [
         [ChartType.STANDARD, stdKeys],
@@ -614,7 +629,9 @@
           return -getMinConstant(gameVer, official);
         });
         const trimmedLv = lv[4] === 0 ? lv.slice(0, 4) : lv;
-        songs.push({ debut, genre, name, dx, lv: trimmedLv });
+        const out = { debut, genre, name, dx, lv: trimmedLv };
+        if (ico) out.ico = ico;
+        songs.push(out);
       });
     }
     return { songs, versionNames: [], sourceUpdatedAt: null };
@@ -668,7 +685,7 @@
   async function fetchDxRatingSource(region, forceRefresh, onStatus) {
     const key = `src_dxrating_${region}`;
     const cached = loadCachedWithTTL(key);
-    if (!forceRefresh && cached && cached.fresh) {
+    if (!forceRefresh && cached && cached.fresh && cached.data?.hasCovers) {
       return { ...cached.data, fromCache: true };
     }
 
@@ -692,6 +709,7 @@
       versionNames: normalized.versionNames,
       sourceUpdatedAt: normalized.sourceUpdatedAt,
       fetchedAt: Date.now(),
+      hasCovers: true,
     };
     saveCachedWithTTL(key, payload);
     return { ...payload, fromCache: false };
@@ -700,7 +718,7 @@
   async function fetchOtogeSource(gameVer, region, forceRefresh, onStatus) {
     const key = `src_otoge_${region}`;
     const cached = loadCachedWithTTL(key);
-    if (!forceRefresh && cached && cached.fresh) {
+    if (!forceRefresh && cached && cached.fresh && cached.data?.hasCovers) {
       return { ...cached.data, fromCache: true };
     }
 
@@ -718,6 +736,7 @@
       versionNames: [],
       sourceUpdatedAt: null,
       fetchedAt: Date.now(),
+      hasCovers: true,
     };
     saveCachedWithTTL(key, payload);
     return { ...payload, fromCache: false };
@@ -1024,6 +1043,7 @@
         fallbackLevel: getMinConstant(gameVer, ''),
         source: 'recent',
         fcapUnknown: false,
+        imgUrl: imgSrc && (imgSrc.startsWith('https://') || imgSrc.startsWith('/maimai-mobile/')) ? imgSrc : null,
       });
     }
     return records;
@@ -1114,6 +1134,367 @@
       });
     }
     return records;
+  }
+
+  // =========================================================================
+  // 好友 B50 擷取（只支援已加入「最愛」嘅好友）
+  // =========================================================================
+
+  function extractFriendApFc(row) {
+    const img = row.querySelector('tr:last-child td:last-child img:nth-child(2)');
+    if (!img) return null;
+    const src = (img.getAttribute('src') || '').replace(/\?ver=.*$/, '');
+    const status = src.substring(src.lastIndexOf('_') + 1, src.lastIndexOf('.'));
+    if (!status || status === 'back') return null;
+    return status.replace('ap', 'AP').replace('p', '+').toUpperCase();
+  }
+
+  function extractFriendSync(row) {
+    const img = row.querySelector('tr:last-child td:last-child img:first-child');
+    if (!img) return null;
+    const src = (img.getAttribute('src') || '').replace(/\?ver=.*$/, '');
+    const status = src.substring(src.lastIndexOf('_') + 1, src.lastIndexOf('.'));
+    if (!status || status === 'back') return null;
+    return status.toUpperCase().replace('P', '+').replace('FDX', 'FSD');
+  }
+
+  function parseFavoriteFriendsFromDoc(doc) {
+    const friends = [];
+    const seen = new Set();
+    const icons = Array.from(doc.querySelectorAll('img.friend_favorite_icon'));
+    for (const icon of icons) {
+      const card = icon.parentElement;
+      if (!card) continue;
+      const idxEl = card.querySelector('[name=idx]');
+      const idx = idxEl ? idxEl.value : '';
+      if (!idx || seen.has(idx)) continue;
+      seen.add(idx);
+      const name = getText(card.querySelector('.name_block')) || `好友 ${idx.slice(0, 6)}`;
+      const ratingTxt = getText(card.querySelector('.rating_block'));
+      const ratingNum = ratingTxt ? parseInt(ratingTxt.replace(/[^\d]/g, ''), 10) : null;
+      friends.push({
+        idx,
+        name,
+        officialRating: Number.isNaN(ratingNum) ? null : ratingNum,
+      });
+    }
+    return friends;
+  }
+
+  async function fetchFavoriteFriends() {
+    if (path === FRIEND_LIST_PATH) {
+      return parseFavoriteFriendsFromDoc(document);
+    }
+    const doc = await fetchPage(FRIEND_LIST_PATH);
+    return parseFavoriteFriendsFromDoc(doc);
+  }
+
+  async function fetchFriendDifficultyScores(friendIdx, difficulty, baseUrl, gameVer, visitedKeys) {
+    const url = baseUrl + encodeURIComponent(friendIdx);
+    const doc = await fetchPage(url);
+    const rows = Array.from(doc.querySelectorAll('.main_wrapper.t_c .m_15'));
+    const records = [];
+    let currentGenre = '';
+    for (const row of rows) {
+      if (row.classList.contains('screw_block')) {
+        currentGenre = getText(row);
+        continue;
+      }
+      if (
+        !row.classList.contains('w_450') ||
+        !row.classList.contains('m_15') ||
+        !row.classList.contains('p_3') ||
+        !row.classList.contains('f_0')
+      ) {
+        continue;
+      }
+      const achTd = row.querySelector('td.w_120.f_b:last-child');
+      const achTxt = getText(achTd);
+      if (!achTxt || achTxt === '0' || achTxt.includes('―')) continue;
+      const achievement = parseFloat(achTxt);
+      if (!achievement) continue;
+
+      const songName = extractSongNameFromListRow(row);
+      const chartType = extractChartType(row);
+      const lvText = getText(row.querySelector('.music_lv_block'));
+      const key = getSongKey(songName, currentGenre, chartType, difficulty);
+      if (visitedKeys.has(key)) continue;
+      visitedKeys.add(key);
+
+      records.push({
+        songName,
+        genre: currentGenre,
+        difficulty,
+        chartType,
+        achievement,
+        fcap: extractFriendApFc(row),
+        sync: extractFriendSync(row),
+        dxscore: null,
+        fallbackLevel: getMinConstant(gameVer, lvText),
+        officialLvText: lvText,
+        source: 'friendVs',
+        fcapUnknown: false,
+      });
+    }
+    return records;
+  }
+
+  // =========================================================================
+  // 歌曲封面 URL 組合（支援 otoge-db PNG → reiwa WebP → DXRating JPG）
+  // =========================================================================
+
+  function getCoverUrls(rec, props) {
+    const candidates = [];
+    if (rec?.imgUrl && /^https:\/\/|^\/maimai-mobile\//.test(rec.imgUrl)) {
+      candidates.push(rec.imgUrl);
+    }
+    if (props?.ico) {
+      const ico = String(props.ico).replace(/\.[a-z0-9]+$/i, '');
+      candidates.push(`${JACKET_PNG_BASE}${encodeURIComponent(ico)}.png`);
+      candidates.push(`${JACKET_WEBP_BASE}${encodeURIComponent(ico)}.webp`);
+    }
+    if (props?.dxrImg) {
+      candidates.push(`${DXR_COVER_BASE}${encodeURIComponent(props.dxrImg)}.jpg`);
+    }
+    return {
+      primary: candidates[0] || '',
+      fallback: candidates[1] || '',
+      fallback2: candidates[2] || '',
+    };
+  }
+
+  // =========================================================================
+  // 頁面 LEVEL 方塊自動改顯示譜面定數（例如 14 → 14.1 / 13+ → 13.8）
+  // =========================================================================
+
+  function formatConstantLabel(rawLv, gameVer, officialText) {
+    if (typeof rawLv === 'number' && rawLv !== 0) {
+      return {
+        text: Math.abs(rawLv).toFixed(1) + (rawLv < 0 ? '~' : ''),
+        estimated: rawLv < 0,
+      };
+    }
+    const est = getMinConstant(gameVer, officialText);
+    return { text: `${est.toFixed(1)}~`, estimated: true };
+  }
+
+  function applyLevelReplacement(el, label, estimated) {
+    if (!el) return;
+    if (!el.dataset.maiOrigLv) {
+      el.dataset.maiOrigLv = (el.textContent || '').trim();
+      el.dataset.maiOrigStyle = el.getAttribute('style') || '';
+    }
+    el.textContent = label;
+    el.title = `原顯示等級：${el.dataset.maiOrigLv}${estimated ? '（暫為估算定數）' : '（精確定數）'}`;
+    el.style.whiteSpace = 'nowrap';
+    el.style.letterSpacing = '-0.4px';
+    el.style.fontSize = el.classList.contains('music_lv_block') ? '12.5px' : '0.9em';
+    if (estimated) {
+      el.style.color = '#b45309';
+    }
+  }
+
+  function findPlaylogLevelEl(row) {
+    // 1. 先試常見 class
+    const direct = row.querySelector(
+      '.music_lv_block, .playlog_lv_block, .playlog_level_block, .music_lv_back, [class*="level_txt"], [class*="lv_txt"]'
+    );
+    if (direct) return direct;
+
+    // 2. 匹配「LEVEL」標籤隔離/下方嘅數值方塊（如 iPad/手機最新 playlog 排版）
+    const allEls = Array.from(row.querySelectorAll('div, span'));
+    for (const el of allEls) {
+      if (el.children.length === 0 && (el.textContent || '').trim().toUpperCase() === 'LEVEL') {
+        const next = el.nextElementSibling;
+        if (next && /^(?:1[0-5]|[1-9])\+?$/.test((next.textContent || '').trim())) {
+          return next;
+        }
+        const parent = el.parentElement;
+        if (parent) {
+          const val = Array.from(parent.querySelectorAll('div, span')).find(
+            (c) =>
+              c !== el &&
+              c.children.length === 0 &&
+              /^(?:1[0-5]|[1-9])\+?$/.test((c.textContent || '').trim())
+          );
+          if (val) return val;
+        }
+      }
+    }
+
+    // 3. 後備掃描（避開達成率、分數、排名與標題）
+    for (const el of allEls) {
+      if (el.children.length > 0) continue;
+      if (
+        el.closest(
+          '.basic_block, .playlog_achievement_txt, .playlog_score_block, .sub_title, .playlog_result_innerblock'
+        )
+      ) {
+        continue;
+      }
+      const txt = (el.textContent || '').trim();
+      if (/^(?:1[0-5]|[1-9])\+?$/.test(txt)) return el;
+    }
+    return null;
+  }
+
+  function restorePageLevels() {
+    document.querySelectorAll('[data-mai-orig-lv]').forEach((el) => {
+      el.textContent = el.dataset.maiOrigLv;
+      const origStyle = el.dataset.maiOrigStyle || '';
+      if (origStyle) el.setAttribute('style', origStyle);
+      else el.removeAttribute('style');
+      delete el.dataset.maiOrigLv;
+      delete el.dataset.maiOrigStyle;
+    });
+    document.querySelectorAll('.mai-b50-injected-lv').forEach((el) => el.remove());
+  }
+
+  function replacePageLevelsWithConstants(db, gameVer) {
+    if (!db) return;
+
+    // A) 最近遊玩紀錄 /maimai-mobile/record/
+    if (path === PLAY_HISTORY_PATH) {
+      const rows = Array.from(document.querySelectorAll('.main_wrapper .p_10.t_l.f_0.v_b'));
+      for (const row of rows) {
+        const titleEl = row.querySelector('.m_5.p_5.f_13');
+        if (!titleEl) continue;
+        const textNode = Array.from(titleEl.childNodes)
+          .reverse()
+          .find((n) => n.nodeType === Node.TEXT_NODE);
+        const songName = normalizeSongName(
+          (textNode ? textNode.textContent : '').replace(/^[\n\t]+|[\n\t]+$/g, '')
+        ).trim();
+        if (!songName) continue;
+        const chartType = extractChartType(row);
+        if (chartType === ChartType.UTAGE) continue;
+
+        const imgEl = row.querySelector('.music_img');
+        const imgSrc = imgEl ? imgEl.getAttribute('src') || '' : '';
+        const genre =
+          songName === 'Link' ? (imgSrc.includes('e90f79d9dcff84df') ? 'niconico' : 'maimai') : '';
+        const bodyClass = row.children[1] ? row.children[1].className || '' : '';
+        const diffName = bodyClass.substring(bodyClass.indexOf('_') + 1, bodyClass.lastIndexOf('_'));
+        const diff = extractDifficultyByName(diffName);
+        if (diff === Difficulty.UTAGE) continue;
+
+        const props = db.getSongProperties(songName, genre, chartType);
+        const rawLv = props && typeof props.lv[diff] === 'number' ? props.lv[diff] : 0;
+        const lvEl = findPlaylogLevelEl(row);
+        if (lvEl) {
+          const origLv = lvEl.dataset.maiOrigLv || getText(lvEl);
+          const { text, estimated } = formatConstantLabel(rawLv, gameVer, origLv);
+          applyLevelReplacement(lvEl, text, estimated);
+        } else if (rawLv !== 0 && !titleEl.querySelector('.mai-b50-injected-lv')) {
+          const badge = document.createElement('span');
+          badge.className = 'mai-b50-injected-lv f_r';
+          badge.style.cssText = `color:${DIFF_COLORS[diff]};font-weight:800;margin-left:6px;`;
+          badge.textContent = formatConstantLabel(rawLv, gameVer, '').text;
+          titleEl.appendChild(badge);
+        }
+      }
+      return;
+    }
+
+    // B) 單筆遊玩紀錄詳情 /maimai-mobile/record/playlogDetail/
+    if (path.startsWith('/maimai-mobile/record/playlogDetail/')) {
+      const diffImg = document.querySelector('.playlog_top_container img.playlog_diff');
+      if (!diffImg) return;
+      const src = diffImg.getAttribute('src') || '';
+      const diff = extractDifficultyByName(src.substring(src.lastIndexOf('_') + 1, src.lastIndexOf('.')));
+      if (diff === Difficulty.UTAGE) return;
+      const chartType = extractChartType(document.body);
+      if (chartType === ChartType.UTAGE) return;
+      const songName = extractSongNameFromListRow(document.body);
+      const songImg = document.querySelector('img.music_img');
+      const imgSrc = songImg ? songImg.getAttribute('src') || '' : '';
+      const genre =
+        songName === 'Link' ? (imgSrc.includes('e90f79d9dcff84df') ? 'niconico' : 'maimai') : '';
+      const props = db.getSongProperties(songName, genre, chartType);
+      const rawLv = props && typeof props.lv[diff] === 'number' ? props.lv[diff] : 0;
+      const lvEl = findPlaylogLevelEl(document.body);
+      if (lvEl) {
+        const origLv = lvEl.dataset.maiOrigLv || getText(lvEl);
+        const { text, estimated } = formatConstantLabel(rawLv, gameVer, origLv);
+        applyLevelReplacement(lvEl, text, estimated);
+      } else if (rawLv !== 0) {
+        const titleEl = document.querySelector('.basic_block.break');
+        if (titleEl && !titleEl.querySelector('.mai-b50-injected-lv')) {
+          const badge = document.createElement('div');
+          badge.className = 'mai-b50-injected-lv f_r';
+          badge.style.cssText = `color:${DIFF_COLORS[diff]};font-weight:800;`;
+          badge.textContent = formatConstantLabel(rawLv, gameVer, '').text;
+          titleEl.appendChild(badge);
+        }
+      }
+      return;
+    }
+
+    // C) 歌曲詳情頁 /maimai-mobile/record/musicDetail/
+    if (path.startsWith('/maimai-mobile/record/musicDetail/')) {
+      if (document.querySelectorAll('.music_utage_btn').length > 0) return;
+      const songName = normalizeSongName(getText(document.querySelector('.m_5.f_15.break')));
+      const genre = getText(document.querySelector('.t_r.blue'));
+      const chartType = extractChartType(document.body);
+      const props = db.getSongProperties(songName, genre, chartType);
+
+      Array.from(document.querySelectorAll('.music_detail_table tr')).forEach((row, idx) => {
+        const lvEl = row.querySelector('.music_lv_back');
+        if (!lvEl) return;
+        const rawLv = props && typeof props.lv[idx] === 'number' ? props.lv[idx] : 0;
+        const origLv = lvEl.dataset.maiOrigLv || getText(lvEl);
+        const { text, estimated } = formatConstantLabel(rawLv, gameVer, origLv);
+        applyLevelReplacement(lvEl, text, estimated);
+      });
+      ['basic', 'advanced', 'expert', 'master', 'remaster'].forEach((id, idx) => {
+        const lvEl = document.querySelector(`#${id} .music_lv_back`);
+        if (!lvEl) return;
+        const rawLv = props && typeof props.lv[idx] === 'number' ? props.lv[idx] : 0;
+        const origLv = lvEl.dataset.maiOrigLv || getText(lvEl);
+        const { text, estimated } = formatConstantLabel(rawLv, gameVer, origLv);
+        applyLevelReplacement(lvEl, text, estimated);
+      });
+      return;
+    }
+
+    // D) 歌曲清單、Rating 對象曲、好友對戰列表
+    if (
+      path.startsWith('/maimai-mobile/record/music') ||
+      path === RATING_TARGET_PATH ||
+      path.startsWith('/maimai-mobile/friend/friendGenreVs/battleStart/') ||
+      path.startsWith('/maimai-mobile/friend/friendLevelVs/battleStart/')
+    ) {
+      const urlDiffParam = parseInt(new URLSearchParams(location.search).get('diff') || '', 10);
+      const rows = Array.from(document.querySelectorAll('.main_wrapper.t_c .m_15'));
+      let currentGenre = '';
+      for (const row of rows) {
+        if (row.classList.contains('screw_block')) {
+          currentGenre = getText(row);
+          continue;
+        }
+        const lvEl = row.querySelector('.music_lv_block');
+        if (!lvEl) continue;
+        const nameEl = row.querySelector('.music_name_block');
+        if (!nameEl) continue;
+        const songName = normalizeSongName(getText(nameEl));
+        const chartType = extractChartType(row);
+        if (chartType === ChartType.UTAGE) continue;
+
+        let diff = !Number.isNaN(urlDiffParam) && urlDiffParam >= 0 && urlDiffParam <= 4 ? urlDiffParam : null;
+        if (diff === null) {
+          const target = row.classList.contains('pointer') ? row : row.querySelector('.pointer') || row;
+          const m = (target.className || '').match(/music_([a-z]+)_score_back/);
+          diff = m ? extractDifficultyByName(m[1]) : Difficulty.MASTER;
+        }
+        if (diff === Difficulty.UTAGE) continue;
+
+        const props = db.getSongProperties(songName, currentGenre, chartType);
+        const rawLv = props && typeof props.lv[diff] === 'number' ? props.lv[diff] : 0;
+        const origLv = lvEl.dataset.maiOrigLv || getText(lvEl);
+        const { text, estimated } = formatConstantLabel(rawLv, gameVer, origLv);
+        applyLevelReplacement(lvEl, text, estimated);
+      }
+    }
   }
 
   // =========================================================================
@@ -1259,6 +1640,7 @@
         rating: baseRating + apBonus,
         intRating: Math.floor(baseRating + apBonus),
         isNew,
+        coverUrls: getCoverUrls(rec, props),
       };
       if (isNew) newRecords.push(enriched);
       else oldRecords.push(enriched);
@@ -1355,7 +1737,7 @@
     * { box-sizing: border-box; }
     .fab {
       position: fixed;
-      right: 16px;
+      left: 16px;
       bottom: calc(18px + env(safe-area-inset-bottom, 0px));
       z-index: 2147483000;
       display: inline-flex;
@@ -1610,35 +1992,69 @@
     .section-sub { font-size: 12px; color: #94a3b8; font-variant-numeric: tabular-nums; }
     .cards-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-      gap: 8px;
+      grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+      gap: 9px;
     }
     .song-card {
       position: relative;
       display: flex;
-      flex-direction: column;
-      gap: 5px;
+      flex-direction: row;
+      align-items: center;
+      gap: 10px;
       background: #1e293b;
       border: 1px solid rgba(148, 163, 184, 0.14);
       border-left: 4px solid var(--diff-color, #a855f7);
       border-radius: 10px;
-      padding: 9px 11px;
+      padding: 8px 10px;
       transition: transform 0.12s, border-color 0.12s;
       text-decoration: none;
       color: inherit;
+      min-width: 0;
     }
     .song-card:hover { transform: translateY(-1px); border-color: rgba(148, 163, 184, 0.4); }
     .song-card.out { opacity: 0.72; }
-    .card-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
-    .card-rank { font-size: 11px; font-weight: 800; color: #94a3b8; font-variant-numeric: tabular-nums; }
-    .badges { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .cover-wrap {
+      position: relative;
+      flex: 0 0 58px;
+      width: 58px;
+      height: 58px;
+      border-radius: 8px;
+      overflow: hidden;
+      background: linear-gradient(135deg, rgba(15, 23, 42, 0.9), rgba(51, 65, 85, 0.8));
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .cover-img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .cover-ph {
+      font-size: 20px;
+      color: var(--diff-color, #94a3b8);
+      opacity: 0.8;
+      user-select: none;
+    }
+    .card-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .card-top { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
+    .card-rank { font-size: 11px; font-weight: 800; color: #94a3b8; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+    .badges { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; justify-content: flex-end; }
     .badge {
       display: inline-block;
-      padding: 1px 5px;
+      padding: 1px 4px;
       border-radius: 4px;
-      font-size: 10px;
+      font-size: 9.5px;
       font-weight: 800;
-      line-height: 1.4;
+      line-height: 1.35;
       letter-spacing: 0.02em;
     }
     .badge-dx { background: rgba(249, 115, 22, 0.2); color: #fdba74; border: 1px solid rgba(249, 115, 22, 0.35); }
@@ -1649,7 +2065,7 @@
     .badge-est { background: rgba(245, 158, 11, 0.2); color: #fcd34d; }
     .badge-ov { background: rgba(56, 189, 248, 0.2); color: #bae6fd; }
     .card-name {
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 700;
       color: #f8fafc;
       white-space: nowrap;
@@ -1660,23 +2076,78 @@
       display: flex;
       justify-content: space-between;
       align-items: flex-end;
-      gap: 6px;
-      margin-top: 2px;
+      gap: 4px;
     }
-    .card-achv { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; color: #e2e8f0; }
-    .card-rank-title { font-size: 11px; color: #cbd5e1; margin-left: 4px; font-weight: 800; }
-    .card-rt-wrap { text-align: right; }
-    .card-rt { font-size: 18px; font-weight: 900; line-height: 1; color: #7dd3fc; font-variant-numeric: tabular-nums; }
+    .card-achv { font-size: 11.5px; font-weight: 700; font-variant-numeric: tabular-nums; color: #e2e8f0; }
+    .card-rank-title { font-size: 10px; color: #cbd5e1; margin-left: 3px; font-weight: 800; }
+    .card-rt-wrap { text-align: right; flex-shrink: 0; }
+    .card-rt { font-size: 17px; font-weight: 900; line-height: 1; color: #7dd3fc; font-variant-numeric: tabular-nums; }
     .card-lv { font-size: 10px; color: #94a3b8; font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .tbl-song-cell { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .tbl-cover-wrap {
+      flex: 0 0 28px;
+      width: 28px;
+      height: 28px;
+      border-radius: 5px;
+      overflow: hidden;
+      background: #0f172a;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .tbl-cover-wrap .cover-ph { font-size: 12px; }
+    .tbl-song-link { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #f1f5f9; text-decoration: none; }
+    .tbl-song-link:hover { color: #7dd3fc; text-decoration: underline; }
+    .friend-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 8px 12px;
+      margin-bottom: 12px;
+      background: rgba(168, 85, 247, 0.14);
+      border: 1px solid rgba(168, 85, 247, 0.38);
+      border-radius: 10px;
+      font-size: 12px;
+      color: #e9d5ff;
+    }
+    .friends-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+      gap: 9px;
+      margin-top: 10px;
+    }
+    .friend-card {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 10px 12px;
+      background: #1e293b;
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 10px;
+    }
+    .friend-card-name { font-size: 13px; font-weight: 800; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .friend-card-sub { font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums; margin-top: 2px; }
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      color: #cbd5e1;
+      cursor: pointer;
+      user-select: none;
+    }
+    .toggle-label input { accent-color: #38bdf8; cursor: pointer; }
     .table-wrap { overflow-x: auto; border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 10px; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
-    th, td { padding: 7px 9px; text-align: left; border-bottom: 1px solid rgba(148, 163, 184, 0.1); white-space: nowrap; }
+    th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid rgba(148, 163, 184, 0.1); white-space: nowrap; }
     th { background: #1e293b; color: #94a3b8; font-weight: 700; position: sticky; top: 0; }
     tr:hover td { background: rgba(51, 65, 85, 0.35); }
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     td.name-col { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    td.name-col a { color: #f1f5f9; text-decoration: none; }
-    td.name-col a:hover { color: #7dd3fc; text-decoration: underline; }
     .drawer {
       margin-top: 16px;
       background: #1e293b;
@@ -1706,7 +2177,7 @@
     @media (max-width: 640px) {
       .backdrop { padding: 0; align-items: flex-end; }
       .modal { border-radius: 16px 16px 0 0; max-height: 94vh; width: 100%; }
-      .cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .cards-grid { grid-template-columns: 1fr; }
       .stat-val { font-size: 20px; }
     }
   `;
@@ -1731,6 +2202,7 @@
     notice: '',
     tab: 'b50', // b50 | new | old | all | suggest
     viewMode: savedPrefs.viewMode || 'cards',
+    showPageConstants: savedPrefs.showPageConstants !== false,
     dbSource: savedPrefs.dbSource || 'auto', // auto | magic | dxrating | otoge
     activeSource: null,
     sourceUpdatedAt: null,
@@ -1752,6 +2224,15 @@
     overridesText: lsGet('overrides', '') || '',
     baseDb: null,
     ratingData: null,
+    mode: 'self', // self | friend
+    friendsList: null,
+    friendsLoading: false,
+    friendsError: '',
+    selectedFriend: null,
+    friendRecords: [],
+    friendRatingData: null,
+    friendTimestamp: null,
+    friendCache: {},
   };
 
   // 啟動時先讀本地快取（唔會自動敲 maimai-NET 伺服器）
@@ -1793,6 +2274,29 @@
   const $body = shadow.getElementById('body');
   const $toast = shadow.getElementById('toast');
 
+  // 安全嘅圖片錯誤後備（唔用 inline onerror，避免 CSP/XSS 問題）
+  $body.addEventListener(
+    'error',
+    (e) => {
+      const img = e.target;
+      if (!img || img.tagName !== 'IMG' || !img.classList.contains('cover-img')) return;
+      if (img.dataset.fb1) {
+        img.src = img.dataset.fb1;
+        delete img.dataset.fb1;
+      } else if (img.dataset.fb2) {
+        img.src = img.dataset.fb2;
+        delete img.dataset.fb2;
+      } else {
+        img.style.display = 'none';
+        const ph = img.nextElementSibling;
+        if (ph && ph.classList.contains('cover-ph')) {
+          ph.style.display = 'block';
+        }
+      }
+    },
+    true
+  );
+
   let toastTimer = null;
   function showToast(msg) {
     $toast.textContent = msg;
@@ -1827,6 +2331,9 @@
         { preferredSource: state.dbSource, forceRefresh }
       );
       applyDbMeta(dbInfo);
+      if (state.showPageConstants) {
+        replacePageLevelsWithConstants(dbInfo.db, state.gameVer);
+      }
       if (state.rawRecords.length) {
         state.ratingData = analyzeRating(
           dbInfo.db,
@@ -1849,6 +2356,15 @@
         });
         updateFab();
       }
+      if (state.friendRecords.length) {
+        state.friendRatingData = analyzeRating(
+          dbInfo.db,
+          state.friendRecords,
+          state.region,
+          state.gameVer,
+          state.overridesText
+        );
+      }
     } catch (e) {
       state.error = e.message || String(e);
     }
@@ -1867,12 +2383,107 @@
         showToast(
           state.isExpiredCache
             ? `無法連線，暫用過期快取 (${label})`
-            : `定數已更新：${label} (${state.dbSongCount} 張)`
+            : `定數已更新：${label} (${state.dbSongCount} 組)`
         );
       }
     } finally {
       state.dbRefreshing = false;
       renderDbBar();
+    }
+  }
+
+  async function loadFavoriteFriendsList(force = false) {
+    if (state.friendsLoading) return;
+    if (!force && Array.isArray(state.friendsList)) return;
+    state.friendsLoading = true;
+    state.friendsError = '';
+    renderResults();
+    try {
+      state.friendsList = await fetchFavoriteFriends();
+    } catch (e) {
+      state.friendsError = e.message || String(e);
+    } finally {
+      state.friendsLoading = false;
+      renderResults();
+    }
+  }
+
+  async function runFriendFetch(friend, force = false) {
+    if (!friend || !friend.idx || state.loading) return;
+    state.open = true;
+    $backdrop.classList.add('open');
+    state.mode = 'friend';
+    state.selectedFriend = friend;
+    state.tab = 'b50';
+    state.error = '';
+    state.notice = '';
+
+    // 同一 session 內切換已抓過嘅好友直接用快取
+    const mem = state.friendCache[friend.idx];
+    if (!force && mem && state.baseDb) {
+      state.friendRecords = mem.records;
+      state.friendTimestamp = mem.timestamp;
+      state.friendRatingData = analyzeRating(
+        state.baseDb,
+        mem.records,
+        state.region,
+        state.gameVer,
+        state.overridesText
+      );
+      render();
+      return;
+    }
+
+    state.loading = true;
+    state.friendRatingData = null;
+    render();
+    try {
+      setProgress(`偵測版本與定數表（好友：${friend.name}）...`, 10);
+      const region = getRegionFromOrigin();
+      const detectedVer = await detectGameVersion();
+      state.region = region;
+      state.gameVer = detectedVer;
+
+      const dbInfo = await loadSongDatabase(
+        detectedVer,
+        region,
+        (msg) => setProgress(msg, 18),
+        { preferredSource: state.dbSource, forceRefresh: false }
+      );
+      applyDbMeta(dbInfo);
+
+      const visited = new Set();
+      let all = [];
+      for (let i = 0; i < FRIEND_SCORE_URLS.length; i++) {
+        const [diff, url] = FRIEND_SCORE_URLS[i];
+        setProgress(`擷取好友 ${friend.name} · ${DIFF_TEXT[diff]} (${i + 1}/5)...`, 25 + i * 14);
+        await sleep(FETCH_DELAY_MS + 60);
+        all = all.concat(
+          await fetchFriendDifficultyScores(friend.idx, diff, url, detectedVer, visited)
+        );
+      }
+      if (!all.length) {
+        throw new Error(`讀唔到好友「${friend.name}」嘅分數，請確認對方已加入「最愛好友（★）」且有遊玩紀錄。`);
+      }
+      setProgress('計算好友 B50...', 96);
+      const now = Date.now();
+      state.friendRecords = all;
+      state.friendTimestamp = now;
+      state.friendCache[friend.idx] = { records: all, timestamp: now };
+      state.friendRatingData = analyzeRating(
+        dbInfo.db,
+        all,
+        region,
+        detectedVer,
+        state.overridesText
+      );
+      state.notice = `已擷取好友「${friend.name}」共 ${all.length} 張譜面成績。`;
+    } catch (e) {
+      state.error = e.message || String(e);
+    } finally {
+      state.loading = false;
+      state.progressPct = 0;
+      render();
     }
   }
 
@@ -1966,9 +2577,13 @@
       }
 
       setProgress('計算 B50...', 98);
+      state.mode = 'self';
       state.rawRecords = all;
       state.timestamp = Date.now();
       state.ratingData = analyzeRating(db, all, region, detectedVer, state.overridesText);
+      if (state.showPageConstants) {
+        replacePageLevelsWithConstants(db, detectedVer);
+      }
 
       lsSet('scores', {
         records: all,
@@ -2011,6 +2626,17 @@
     return out;
   }
 
+  function renderCoverHtml(r, isSmall = false) {
+    const cu = r.coverUrls || {};
+    const wrapClass = isSmall ? 'tbl-cover-wrap' : 'cover-wrap';
+    if (!cu.primary) {
+      return `<div class="${wrapClass}"><span class="cover-ph">♪</span></div>`;
+    }
+    const fb1 = cu.fallback ? ` data-fb1="${esc(cu.fallback)}"` : '';
+    const fb2 = cu.fallback2 ? ` data-fb2="${esc(cu.fallback2)}"` : '';
+    return `<div class="${wrapClass}"><img class="cover-img" src="${esc(cu.primary)}"${fb1}${fb2} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none">♪</span></div>`;
+  }
+
   function renderCard(r, displayIdx, showOutDim = false) {
     const color = DIFF_COLORS[r.difficulty] || '#a855f7';
     const ctBadge =
@@ -2030,23 +2656,26 @@
       : '';
     const href = getArcadeSongLink(r.songName, r.chartType, r.difficulty);
     return `<a class="song-card ${showOutDim && !r.isTarget ? 'out' : ''}" style="--diff-color:${color}" href="${esc(href)}" target="_blank" rel="noopener noreferrer"${unknownApTip}>
-      <div class="card-top">
-        <span class="card-rank">#${displayIdx}${r.fcapUnknown ? ' ?' : ''}</span>
-        <div class="badges">
-          ${ctBadge}
-          <span class="badge badge-diff">${esc(DIFF_SHORT[r.difficulty])}</span>
-          ${fcapBadge}${estBadge}
+      ${renderCoverHtml(r, false)}
+      <div class="card-main">
+        <div class="card-top">
+          <span class="card-rank">#${displayIdx}${r.fcapUnknown ? ' ?' : ''}</span>
+          <div class="badges">
+            ${ctBadge}
+            <span class="badge badge-diff">${esc(DIFF_SHORT[r.difficulty])}</span>
+            ${fcapBadge}${estBadge}
+          </div>
         </div>
-      </div>
-      <div class="card-name" title="${esc(r.songName)}">${esc(r.songName)}</div>
-      <div class="card-bottom">
-        <div>
-          <span class="card-achv">${r.achievement.toFixed(4)}%</span>
-          <span class="card-rank-title">${esc(r.rankTitle)}</span>
-        </div>
-        <div class="card-rt-wrap">
-          <div class="card-rt">${r.intRating}${r.apBonus ? '<span style="font-size:10px;color:#fde047;margin-left:2px">+1</span>' : ''}</div>
-          <div class="card-lv">定數 ${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</div>
+        <div class="card-name" title="${esc(r.songName)}">${esc(r.songName)}</div>
+        <div class="card-bottom">
+          <div>
+            <span class="card-achv">${r.achievement.toFixed(4)}%</span>
+            <span class="card-rank-title">${esc(r.rankTitle)}</span>
+          </div>
+          <div class="card-rt-wrap">
+            <div class="card-rt">${r.intRating}${r.apBonus ? '<span style="font-size:10px;color:#fde047;margin-left:2px">+1</span>' : ''}</div>
+            <div class="card-lv">定數 ${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</div>
+          </div>
         </div>
       </div>
     </a>`;
@@ -2072,7 +2701,7 @@
           : `<td class="num">${r.version >= 0 ? esc(getVersionName(r.version)) : '?'}</td>`;
         return `<tr>
           <td class="num">${r.rankNo || i + 1}</td>
-          <td class="name-col" title="${esc(r.songName)}"><a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(r.songName)}</a></td>
+          <td class="name-col" title="${esc(r.songName)}"><div class="tbl-song-cell">${renderCoverHtml(r, true)}<a class="tbl-song-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(r.songName)}</a></div></td>
           <td><span class="badge ${r.chartType === ChartType.DX ? 'badge-dx' : 'badge-std'}">${esc(getChartTypeName(r.chartType))}</span></td>
           <td style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</td>
           <td class="num">${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</td>
@@ -2114,11 +2743,13 @@
     const extraVerOpt = !MAGIC_URLS[state.gameVer]
       ? `<option value="${state.gameVer}" selected>v${state.gameVer} (新版本)</option>`
       : '';
+    const isFriendMode = state.mode === 'friend' && state.selectedFriend;
+    const activeTime = isFriendMode ? state.friendTimestamp : state.timestamp;
 
     $header.innerHTML = `
       <div class="title-wrap">
         <span class="title">maimai DX B50 檢視器</span>
-        <span class="meta">${state.timestamp ? `更新：${esc(formatTime(state.timestamp))}` : '尚未擷取'}</span>
+        <span class="meta">${activeTime ? `更新：${esc(formatTime(activeTime))}` : '尚未擷取'}</span>
       </div>
       <div class="header-actions">
         <select id="sel-region" title="區服">
@@ -2127,7 +2758,7 @@
         </select>
         <select id="sel-ver" title="計分版本">${extraVerOpt}${versionOptions}</select>
         <button type="button" class="btn btn-primary" id="btn-fetch" ${state.loading ? 'disabled' : ''}>
-          ${state.loading ? '擷取中...' : state.rawRecords.length ? '↻ 重新擷取' : '🚀 立即擷取'}
+          ${state.loading ? '擷取中...' : state.rawRecords.length ? (isFriendMode ? '↻ 擷取自己' : '↻ 重新擷取') : '🚀 立即擷取'}
         </button>
         <button type="button" class="btn btn-close" id="btn-close" title="關閉 (Esc)">×</button>
       </div>
@@ -2166,9 +2797,13 @@
     $dbBar.innerHTML = `
       <div class="db-bar-left">
         <span class="${pillClass}">${esc(pillText)}</span>
-        <span>${esc(timeInfo)}${state.dbSongCount ? ` · ${state.dbSongCount} 張譜面` : ''}</span>
+        <span>${esc(timeInfo)}${state.dbSongCount ? ` · ${state.dbSongCount} 組譜面` : ''}</span>
       </div>
       <div class="db-bar-right">
+        <label class="toggle-label" title="自動將 maimai-NET 頁面上的 14 / 14+ 改顯示為精確定數（例如 14.1 / 14.2）">
+          <input type="checkbox" id="chk-page-lv" ${state.showPageConstants ? 'checked' : ''} />
+          <span>頁面定數</span>
+        </label>
         <select id="sel-db-src" title="選擇歌曲定數來源" ${state.loading || state.dbRefreshing ? 'disabled' : ''}>
           <option value="auto" ${state.dbSource === 'auto' ? 'selected' : ''}>自動切換 (推薦)</option>
           <option value="magic" ${state.dbSource === 'magic' ? 'selected' : ''}>myjian (magic.json)</option>
@@ -2181,6 +2816,18 @@
       </div>
     `;
 
+    shadow.getElementById('chk-page-lv').onchange = async (e) => {
+      state.showPageConstants = e.target.checked;
+      savePrefs({ showPageConstants: state.showPageConstants });
+      if (state.showPageConstants) {
+        if (!state.baseDb) await ensureDbAndRecalc(true, false);
+        else replacePageLevelsWithConstants(state.baseDb, state.gameVer);
+        showToast('已開啟頁面顯示定數');
+      } else {
+        restorePageLevels();
+        showToast('已還原頁面原本等級顯示');
+      }
+    };
     shadow.getElementById('sel-db-src').onchange = (e) => {
       state.dbSource = e.target.value;
       savePrefs({ dbSource: state.dbSource });
@@ -2196,6 +2843,15 @@
 
   function renderBody() {
     const parts = [];
+    const isFriendMode = state.mode === 'friend' && Boolean(state.selectedFriend);
+    const d = isFriendMode ? state.friendRatingData : state.ratingData;
+    const activeProfile = isFriendMode
+      ? {
+          playerName: state.selectedFriend.name,
+          officialRating: state.selectedFriend.officialRating,
+        }
+      : state.profile;
+    const activeRawCount = isFriendMode ? state.friendRecords.length : state.rawRecords.length;
 
     if (state.loading) {
       parts.push(`<div class="progress-box">
@@ -2218,77 +2874,109 @@
       parts.push(`<div class="alert alert-warn">⚠️ 主來源暫時無法連線，已自動切換至 <b>${esc(SOURCE_LABELS[state.activeSource] || state.activeSource)}</b>${state.isExpiredCache ? ' 的過期本地快取' : ''}${esc(reason)}</div>`);
     }
 
-    if (!state.ratingData || !state.ratingData.newRecords) {
-      if (state.rawRecords.length > 0 && !state.error) {
+    if (isFriendMode) {
+      parts.push(`<div class="friend-banner">
+        <span>👥 正在檢視好友：<b>${esc(state.selectedFriend.name)}</b></span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn" id="btn-refetch-friend" ${state.loading ? 'disabled' : ''}>↻ 重抓此好友</button>
+          <button type="button" class="btn" id="btn-back-self">← 返回自己 B50</button>
+        </div>
+      </div>`);
+    }
+
+    const hasValidData = Boolean(d && d.newRecords);
+    if (!hasValidData && state.tab !== 'friends') {
+      if (isFriendMode && state.loading) {
+        $body.innerHTML = parts.join('');
+        bindFriendBanner();
+        return;
+      }
+      if (!isFriendMode && state.rawRecords.length > 0 && !state.error) {
         parts.push(`<div class="empty">
           <h3>正在讀取本地快取並計算 B50...</h3>
           <p>已搵到本地儲存嘅 ${state.rawRecords.length} 張譜面成績，正套用定數表重算。</p>
         </div>`);
       } else {
         parts.push(`<div class="empty">
-          <h3>一鍵喺本頁睇齊你嘅 B50</h3>
-          <p>唔再需要開新分頁、唔再依賴 <code>window.opener</code>。按下「立即擷取」後，腳本會喺背景直接讀取你登入緊嘅 maimai DX NET 成績頁，同公開譜面定數表結合，即時喺本地計出 B15 / B35。</p>
-          <button type="button" class="btn btn-primary" id="btn-fetch-hero" ${state.loading ? 'disabled' : ''}>
-            ${state.loading ? '擷取中...' : '🚀 開始擷取最新 B50'}
-          </button>
+          <h3>一鍵喺本頁睇齊你同好友嘅 B50</h3>
+          <p>唔再需要開新分頁、唔再依賴 <code>window.opener</code>。按下「立即擷取」後會即時喺本地計出 B15 / B35（連歌曲封面），亦可以直接睇「最愛好友」嘅 B50。</p>
+          <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+            <button type="button" class="btn btn-primary" id="btn-fetch-hero" ${state.loading ? 'disabled' : ''}>
+              ${state.loading ? '擷取中...' : '🚀 開始擷取自己 B50'}
+            </button>
+            <button type="button" class="btn" id="btn-go-friends" ${state.loading ? 'disabled' : ''}>
+              👥 睇好友 B50
+            </button>
+          </div>
         </div>`);
       }
       $body.innerHTML = parts.join('');
+      bindFriendBanner();
       const heroBtn = shadow.getElementById('btn-fetch-hero');
       if (heroBtn) heroBtn.onclick = () => runFullFetch();
+      const goFrBtn = shadow.getElementById('btn-go-friends');
+      if (goFrBtn) {
+        goFrBtn.onclick = () => {
+          state.tab = 'friends';
+          renderBody();
+          loadFavoriteFriendsList(false);
+        };
+      }
       return;
     }
 
-    const d = state.ratingData;
-    if (state.isFallbackVer) {
-      parts.push(`<div class="alert alert-warn">ℹ️ 偵測到遊戲版本為 v${state.gameVer}，目前呢個來源（${esc(SOURCE_LABELS[state.activeSource] || state.activeSource)}）最高收錄到 ${esc(getVersionName(state.dbVer))} (v${state.dbVer})。可以試下轉去「DXRating v1 API」或「otoge-db」，或者喺下方「手動覆蓋定數」。</div>`);
-    }
-    if (d.estimatedCount > 0) {
-      parts.push(`<div class="alert alert-warn">⚠️ B50 入面有 <b>${d.estimatedCount}</b> 首譜面未有精確官方定數（以「估算~」標示），總 Rating 可能同公式有輕微誤差。</div>`);
-    }
-    if (d.unknownFcapTargetCount > 0) {
-      parts.push(`<div class="alert alert-warn">ℹ️ 有 <b>${d.unknownFcapTargetCount}</b> 首 B50 曲目係由「Rating 對象曲」頁面補漏擷取，嗰一頁唔顯示 AP/FC 狀態，若果佢實際係 AP，可能仲有 +1 分差異。</div>`);
-    }
+    if (hasValidData) {
+      if (state.isFallbackVer) {
+        parts.push(`<div class="alert alert-warn">ℹ️ 偵測到遊戲版本為 v${state.gameVer}，目前呢個來源（${esc(SOURCE_LABELS[state.activeSource] || state.activeSource)}）最高收錄到 ${esc(getVersionName(state.dbVer))} (v${state.dbVer})。可以試下轉去「DXRating v1 API」或「otoge-db」，或者喺下方「手動覆蓋定數」。</div>`);
+      }
+      if (d.estimatedCount > 0) {
+        parts.push(`<div class="alert alert-warn">⚠️ B50 入面有 <b>${d.estimatedCount}</b> 首譜面未有精確官方定數（以「估算~」標示），總 Rating 可能同公式有輕微誤差。</div>`);
+      }
+      if (d.unknownFcapTargetCount > 0) {
+        parts.push(`<div class="alert alert-warn">ℹ️ 有 <b>${d.unknownFcapTargetCount}</b> 首 B50 曲目係由「Rating 對象曲」頁面補漏擷取，嗰一頁唔顯示 AP/FC 狀態，若果佢實際係 AP，可能仲有 +1 分差異。</div>`);
+      }
 
-    // 總覽統計卡
-    const official = state.profile?.officialRating;
-    const diffHtml =
-      typeof official === 'number'
-        ? (() => {
-            const diff = d.total - official;
-            if (diff === 0) return '<span class="diff-pos">同公式完全一致 ✓</span>';
-            return `公式 ${official}（<span class="${diff > 0 ? 'diff-pos' : 'diff-neg'}">${diff > 0 ? '+' : ''}${diff}</span>）`;
-          })()
-        : `共擷取 ${state.rawRecords.length} 張譜面`;
+      const official = activeProfile?.officialRating;
+      const diffHtml =
+        typeof official === 'number'
+          ? (() => {
+              const diff = d.total - official;
+              if (diff === 0) return '<span class="diff-pos">同公式完全一致 ✓</span>';
+              return `公式 ${official}（<span class="${diff > 0 ? 'diff-pos' : 'diff-neg'}">${diff > 0 ? '+' : ''}${diff}</span>）`;
+            })()
+          : `共擷取 ${activeRawCount} 張譜面`;
 
-    parts.push(`<div class="stats-grid">
-      <div class="stat-card highlight">
-        <div class="stat-label">${esc(state.profile?.playerName || '玩家')} · 總 Rating (B50)</div>
-        <div class="stat-val">${d.total}</div>
-        <div class="stat-sub">${diffHtml}</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">舊曲 B35 (${d.oldTopCount}/${NUM_TOP_OLD})</div>
-        <div class="stat-val">${d.oldSum}</div>
-        <div class="stat-sub">平均 ${d.oldTopCount ? (d.oldSum / d.oldTopCount).toFixed(1) : '0.0'} / 首</div>
-      </div>
-      <div class="stat-card">
-        <div class="stat-label">新曲 B15 (${d.newTopCount}/${NUM_TOP_NEW})</div>
-        <div class="stat-val">${d.newSum}</div>
-        <div class="stat-sub">平均 ${d.newTopCount ? (d.newSum / d.newTopCount).toFixed(1) : '0.0'} / 首 · ${d.includePrevVer ? '含上一版+AP+1' : '僅本版'}</div>
-      </div>
-    </div>`);
+      parts.push(`<div class="stats-grid">
+        <div class="stat-card highlight">
+          <div class="stat-label">${esc(activeProfile?.playerName || (isFriendMode ? '好友' : '玩家'))} · 總 Rating (B50)</div>
+          <div class="stat-val">${d.total}</div>
+          <div class="stat-sub">${diffHtml}</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">舊曲 B35 (${d.oldTopCount}/${NUM_TOP_OLD})</div>
+          <div class="stat-val">${d.oldSum}</div>
+          <div class="stat-sub">平均 ${d.oldTopCount ? (d.oldSum / d.oldTopCount).toFixed(1) : '0.0'} / 首</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">新曲 B15 (${d.newTopCount}/${NUM_TOP_NEW})</div>
+          <div class="stat-val">${d.newSum}</div>
+          <div class="stat-sub">平均 ${d.newTopCount ? (d.newSum / d.newTopCount).toFixed(1) : '0.0'} / 首 · ${d.includePrevVer ? '含上一版+AP+1' : '僅本版'}</div>
+        </div>
+      </div>`);
+    }
 
     // Tab + Filter Toolbar
+    const showFilters = hasValidData && state.tab !== 'friends';
     parts.push(`<div class="toolbar">
       <div class="tabs">
-        <button type="button" class="tab ${state.tab === 'b50' ? 'active' : ''}" data-tab="b50">B50 總覽</button>
+        ${hasValidData ? `<button type="button" class="tab ${state.tab === 'b50' ? 'active' : ''}" data-tab="b50">B50 總覽</button>
         <button type="button" class="tab ${state.tab === 'new' ? 'active' : ''}" data-tab="new">新曲 (${d.newRecords.length})</button>
         <button type="button" class="tab ${state.tab === 'old' ? 'active' : ''}" data-tab="old">舊曲 (${d.oldRecords.length})</button>
         <button type="button" class="tab ${state.tab === 'all' ? 'active' : ''}" data-tab="all">全部 (${d.newRecords.length + d.oldRecords.length})</button>
-        <button type="button" class="tab ${state.tab === 'suggest' ? 'active' : ''}" data-tab="suggest">推分建議</button>
+        <button type="button" class="tab ${state.tab === 'suggest' ? 'active' : ''}" data-tab="suggest">推分建議</button>` : ''}
+        <button type="button" class="tab ${state.tab === 'friends' ? 'active' : ''}" data-tab="friends">👥 好友 B50</button>
       </div>
-      <div class="filters">
+      ${showFilters ? `<div class="filters">
         <input type="text" id="inp-search" placeholder="搜尋歌名..." value="${esc(state.search)}" style="width:140px" />
         <select id="sel-diff">
           <option value="all" ${state.diffFilter === 'all' ? 'selected' : ''}>全部難度</option>
@@ -2300,40 +2988,45 @@
           <option value="achv" ${state.sortBy === 'achv' ? 'selected' : ''}>按達成率排序</option>
         </select>` : ''}
         ${state.tab !== 'suggest' ? `<button type="button" class="btn" id="btn-view">${state.viewMode === 'cards' ? '☰ 表格' : '⊞ 卡片'}</button>` : ''}
-      </div>
+      </div>` : ''}
     </div>`);
 
     // 獨立結果容器（搜尋輸入時只重繪呢一塊，保留 IME 組字同 drawer 展開狀態）
     parts.push(`<div id="results-area"></div>`);
 
-    // 匯出 / 覆蓋 / 快取管理
-    parts.push(`<div class="export-row">
-      <button type="button" class="btn" id="btn-copy-txt">📋 複製文字版 B50</button>
-      <button type="button" class="btn" id="btn-exp-json">⬇ 匯出全部 JSON</button>
-      <button type="button" class="btn" id="btn-exp-dxr-top">⬇ 匯出 DXRating.net (B50)</button>
-      <button type="button" class="btn" id="btn-exp-dxr-all">⬇ 匯出 DXRating.net (全部)</button>
-      <button type="button" class="btn" id="btn-clear-cache" style="margin-left:auto;color:#fca5a5">🗑 清除本地快取</button>
-    </div>`);
+    if (hasValidData && state.tab !== 'friends') {
+      parts.push(`<div class="export-row">
+        <button type="button" class="btn" id="btn-copy-txt">📋 複製文字版 B50</button>
+        <button type="button" class="btn" id="btn-exp-json">⬇ 匯出全部 JSON</button>
+        <button type="button" class="btn" id="btn-exp-dxr-top">⬇ 匯出 DXRating.net (B50)</button>
+        <button type="button" class="btn" id="btn-exp-dxr-all">⬇ 匯出 DXRating.net (全部)</button>
+        <button type="button" class="btn" id="btn-clear-cache" style="margin-left:auto;color:#fca5a5">🗑 清除本地快取</button>
+      </div>`);
 
-    parts.push(`<details class="drawer" ${state.overridesText ? 'open' : ''}>
-      <summary>手動覆蓋定數（遇到超新曲未收錄時使用，格式同 mai-tools）</summary>
-      <textarea id="txt-overrides" placeholder="每行一首，格式：歌名##dx 或 std##bas/adv/exp/mas/rem##定數&#10;例如：&#10;INTERNET OVERDOSE##dx##mas##13.5&#10;フォニイ##dx##rem##13.3">${esc(state.overridesText)}</textarea>
-      <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
-        <button type="button" class="btn btn-primary" id="btn-apply-ov">套用並重算</button>
-        <span class="meta">只會存喺本地 localStorage，重算唔需要重新擷取成績。</span>
-      </div>
-    </details>`);
+      parts.push(`<details class="drawer" ${state.overridesText ? 'open' : ''}>
+        <summary>手動覆蓋定數（遇到超新曲未收錄時使用，格式同 mai-tools）</summary>
+        <textarea id="txt-overrides" placeholder="每行一首，格式：歌名##dx 或 std##bas/adv/exp/mas/rem##定數&#10;例如：&#10;INTERNET OVERDOSE##dx##mas##13.5&#10;フォニイ##dx##rem##13.3">${esc(state.overridesText)}</textarea>
+        <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
+          <button type="button" class="btn btn-primary" id="btn-apply-ov">套用並重算</button>
+          <span class="meta">只會存喺本地 localStorage，重算唔需要重新擷取成績。</span>
+        </div>
+      </details>`);
+    }
 
     $body.innerHTML = parts.join('');
+    bindFriendBanner();
     renderResults();
 
-    // 綁定事件
     $body.querySelectorAll('.tab').forEach((btn) => {
       btn.onclick = () => {
         state.tab = btn.dataset.tab;
         renderBody();
+        if (state.tab === 'friends') {
+          loadFavoriteFriendsList(false);
+        }
       };
     });
+
     const $search = shadow.getElementById('inp-search');
     if ($search) {
       let composing = false;
@@ -2363,37 +3056,44 @@
       };
     }
 
-    shadow.getElementById('btn-copy-txt').onclick = async () => {
-      const txt = formatB50PlainText(d, state.region, state.gameVer, state.profile);
-      try {
-        await navigator.clipboard.writeText(txt);
-        showToast('已複製 B50 文字版到剪貼簿');
-      } catch {
-        const ta = document.createElement('textarea');
-        ta.value = txt;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        ta.remove();
-        showToast('已複製 B50 文字版到剪貼簿');
-      }
-    };
+    const $copyBtn = shadow.getElementById('btn-copy-txt');
+    if ($copyBtn) {
+      $copyBtn.onclick = async () => {
+        const txt = formatB50PlainText(d, state.region, state.gameVer, activeProfile);
+        try {
+          await navigator.clipboard.writeText(txt);
+          showToast('已複製 B50 文字版到剪貼簿');
+        } catch {
+          const ta = document.createElement('textarea');
+          ta.value = txt;
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          ta.remove();
+          showToast('已複製 B50 文字版到剪貼簿');
+        }
+      };
+    }
 
-    shadow.getElementById('btn-exp-json').onclick = () => {
-      const all = d.newRecords.concat(d.oldRecords).map((r) => ({
-        songName: r.songName,
-        chartType: r.chartType,
-        difficulty: r.difficulty,
-        achievement: r.achievement,
-        genre: r.genre,
-        level: r.level,
-        isEstimated: r.isEstimated,
-        fcap: r.fcap,
-        rating: r.intRating,
-      }));
-      downloadFile(JSON.stringify(all, null, 2), `maimai-scores-${new Date().toISOString().slice(0, 10)}.json`);
-      showToast('已匯出全部成績 JSON');
-    };
+    const $expJson = shadow.getElementById('btn-exp-json');
+    if ($expJson) {
+      $expJson.onclick = () => {
+        const all = d.newRecords.concat(d.oldRecords).map((r) => ({
+          songName: r.songName,
+          chartType: r.chartType,
+          difficulty: r.difficulty,
+          achievement: r.achievement,
+          genre: r.genre,
+          level: r.level,
+          isEstimated: r.isEstimated,
+          fcap: r.fcap,
+          rating: r.intRating,
+        }));
+        const prefix = isFriendMode ? `maimai-friend-${state.selectedFriend.name}` : 'maimai-scores';
+        downloadFile(JSON.stringify(all, null, 2), `${prefix}-${new Date().toISOString().slice(0, 10)}.json`);
+        showToast('已匯出全部成績 JSON');
+      };
+    }
 
     const exportDxr = (onlyTop) => {
       const list = onlyTop
@@ -2409,46 +3109,120 @@
       );
       showToast(`已匯出 DXRating.net JSON (${onlyTop ? 'B50' : '全部'})`);
     };
-    shadow.getElementById('btn-exp-dxr-top').onclick = () => exportDxr(true);
-    shadow.getElementById('btn-exp-dxr-all').onclick = () => exportDxr(false);
+    const $dxrTop = shadow.getElementById('btn-exp-dxr-top');
+    const $dxrAll = shadow.getElementById('btn-exp-dxr-all');
+    if ($dxrTop) $dxrTop.onclick = () => exportDxr(true);
+    if ($dxrAll) $dxrAll.onclick = () => exportDxr(false);
 
-    shadow.getElementById('btn-clear-cache').onclick = () => {
-      lsRemoveByPrefix();
-      state.rawRecords = [];
-      state.baseDb = null;
-      state.activeSource = null;
-      state.sourceUpdatedAt = null;
-      state.dbFetchedAt = null;
-      state.dbSongCount = 0;
-      state.usedFallbackSource = false;
-      state.fallbackErrors = [];
-      state.isExpiredCache = false;
-      state.ratingData = null;
-      state.timestamp = null;
-      state.overridesText = '';
-      state.notice = '';
-      state.error = '';
-      updateFab();
-      render();
-      showToast('已清除全部本地快取');
-    };
+    const $clearBtn = shadow.getElementById('btn-clear-cache');
+    if ($clearBtn) {
+      $clearBtn.onclick = () => {
+        lsRemoveByPrefix();
+        state.rawRecords = [];
+        state.baseDb = null;
+        state.activeSource = null;
+        state.sourceUpdatedAt = null;
+        state.dbFetchedAt = null;
+        state.dbSongCount = 0;
+        state.usedFallbackSource = false;
+        state.fallbackErrors = [];
+        state.isExpiredCache = false;
+        state.ratingData = null;
+        state.timestamp = null;
+        state.overridesText = '';
+        state.mode = 'self';
+        state.selectedFriend = null;
+        state.friendRecords = [];
+        state.friendRatingData = null;
+        state.friendTimestamp = null;
+        state.friendCache = {};
+        state.friendsList = null;
+        state.notice = '';
+        state.error = '';
+        restorePageLevels();
+        updateFab();
+        render();
+        showToast('已清除全部本地快取');
+      };
+    }
 
-    shadow.getElementById('btn-apply-ov').onclick = async () => {
-      state.error = '';
-      state.overridesText = shadow.getElementById('txt-overrides').value || '';
-      lsSet('overrides', state.overridesText);
-      const appliedCount = parseManualOverrides(state.overridesText).length;
-      await ensureDbAndRecalc(true);
-      if (!state.error) {
-        showToast(appliedCount ? `已套用 ${appliedCount} 條覆蓋並重算` : '已清除覆蓋並重算');
-      }
-    };
+    const $applyOv = shadow.getElementById('btn-apply-ov');
+    if ($applyOv) {
+      $applyOv.onclick = async () => {
+        state.error = '';
+        state.overridesText = shadow.getElementById('txt-overrides').value || '';
+        lsSet('overrides', state.overridesText);
+        const appliedCount = parseManualOverrides(state.overridesText).length;
+        await ensureDbAndRecalc(true);
+        if (!state.error) {
+          showToast(appliedCount ? `已套用 ${appliedCount} 條覆蓋並重算` : '已清除覆蓋並重算');
+        }
+      };
+    }
+  }
+
+  function bindFriendBanner() {
+    const backBtn = shadow.getElementById('btn-back-self');
+    if (backBtn) {
+      backBtn.onclick = () => {
+        state.mode = 'self';
+        state.tab = 'b50';
+        state.notice = '';
+        state.error = '';
+        render();
+      };
+    }
+    const refetchBtn = shadow.getElementById('btn-refetch-friend');
+    if (refetchBtn && state.selectedFriend) {
+      refetchBtn.onclick = () => runFriendFetch(state.selectedFriend, true);
+    }
   }
 
   function renderResults() {
     const $res = shadow.getElementById('results-area');
-    const d = state.ratingData;
-    if (!$res || !d || !d.newRecords) return;
+    if (!$res) return;
+
+    if (state.tab === 'friends') {
+      const fParts = [];
+      fParts.push(`<div class="section-head">
+        <span class="section-title">最愛好友清單（maimai DX NET 只容許讀取「最愛」好友成績）</span>
+        <button type="button" class="btn" id="btn-reload-friends" ${state.friendsLoading ? 'disabled' : ''}>${state.friendsLoading ? '載入中...' : '↻ 重新整理好友'}</button>
+      </div>`);
+      if (state.friendsError) {
+        fParts.push(`<div class="alert alert-err">⚠️ ${esc(state.friendsError)}</div>`);
+      } else if (state.friendsLoading) {
+        fParts.push('<div style="padding:24px;text-align:center;color:#94a3b8;font-size:13px;">正在讀取你嘅最愛好友清單...</div>');
+      } else if (Array.isArray(state.friendsList) && state.friendsList.length === 0) {
+        fParts.push(`<div class="empty" style="padding:28px 14px">
+          <h3>未搵到任何最愛好友</h3>
+          <p>請先去 <a href="/maimai-mobile/friend/" style="color:#7dd3fc">maimai-NET 好友頁</a> 將想睇嘅好友加入「最愛（FAVORITE ★）」，然後返嚟撳「重新整理好友」。</p>
+        </div>`);
+      } else if (Array.isArray(state.friendsList)) {
+        fParts.push(`<div class="friends-grid">${state.friendsList.map((f, i) => `
+          <div class="friend-card">
+            <div style="min-width:0">
+              <div class="friend-card-name" title="${esc(f.name)}">${esc(f.name)}</div>
+              <div class="friend-card-sub">${typeof f.officialRating === 'number' ? `公式 Rating：${f.officialRating}` : '最愛好友'}${state.friendCache[f.idx] ? ' · 已快取' : ''}</div>
+            </div>
+            <button type="button" class="btn btn-primary btn-view-friend" data-idx="${i}" ${state.loading ? 'disabled' : ''}>睇 B50</button>
+          </div>
+        `).join('')}</div>`);
+      }
+      $res.innerHTML = fParts.join('');
+      const rel = shadow.getElementById('btn-reload-friends');
+      if (rel) rel.onclick = () => loadFavoriteFriendsList(true);
+      $res.querySelectorAll('.btn-view-friend').forEach((btn) => {
+        btn.onclick = () => {
+          const f = state.friendsList[parseInt(btn.dataset.idx, 10)];
+          if (f) runFriendFetch(f, false);
+        };
+      });
+      return;
+    }
+
+    const isFriendMode = state.mode === 'friend' && Boolean(state.selectedFriend);
+    const d = isFriendMode ? state.friendRatingData : state.ratingData;
+    if (!d || !d.newRecords) return;
 
     const out = [];
     if (state.tab === 'b50') {
@@ -2519,6 +3293,93 @@
     renderBody();
   }
 
+  function injectFriendPageShortcuts() {
+    if (!path.startsWith('/maimai-mobile/friend/')) return;
+    const makeBtn = (friend) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'mai-b50-friend-btn';
+      btn.textContent = '📊 睇 B50';
+      btn.style.cssText =
+        'margin:4px 0 4px 6px;padding:3px 9px;border-radius:999px;border:1px solid #38bdf8;background:#0f172a;color:#7dd3fc;font-size:11px;font-weight:700;cursor:pointer;vertical-align:middle;';
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        runFriendFetch(friend, false);
+      };
+      return btn;
+    };
+
+    if (path.startsWith('/maimai-mobile/friend/friendDetail/')) {
+      const idx = new URLSearchParams(location.search).get('idx');
+      const block = document.querySelector('.see_through_block');
+      if (idx && block && !block.querySelector('.mai-b50-friend-btn')) {
+        const name = getText(block.querySelector('.name_block')) || `好友 ${idx.slice(0, 6)}`;
+        const rtTxt = getText(block.querySelector('.rating_block'));
+        const rtNum = rtTxt ? parseInt(rtTxt.replace(/[^\d]/g, ''), 10) : null;
+        const target = block.querySelector('.comment_block') || block;
+        target.insertAdjacentElement(
+          'afterbegin',
+          makeBtn({ idx, name, officialRating: Number.isNaN(rtNum) ? null : rtNum })
+        );
+      }
+      return;
+    }
+
+    if (
+      path.startsWith('/maimai-mobile/friend/friendGenreVs/battleStart/') ||
+      path.startsWith('/maimai-mobile/friend/friendLevelVs/battleStart/')
+    ) {
+      const idx = new URLSearchParams(location.search).get('idx');
+      const block = document.querySelector('.friend_vs_friend_block');
+      if (idx && block && !block.querySelector('.mai-b50-friend-btn')) {
+        const name = getText(block.querySelector('.t_l')) || `好友 ${idx.slice(0, 6)}`;
+        block.appendChild(makeBtn({ idx, name, officialRating: null }));
+      }
+      return;
+    }
+
+    const friends = parseFavoriteFriendsFromDoc(document);
+    const icons = Array.from(document.querySelectorAll('img.friend_favorite_icon'));
+    icons.forEach((icon) => {
+      const card = icon.parentElement;
+      if (!card || card.querySelector('.mai-b50-friend-btn')) return;
+      const idxEl = card.querySelector('[name=idx]');
+      const idx = idxEl ? idxEl.value : '';
+      const info = friends.find((f) => f.idx === idx);
+      if (!info) return;
+      const target = card.querySelector('.friend_comment_block') || card.querySelector('.comment_block') || card;
+      target.insertAdjacentElement('afterbegin', makeBtn(info));
+    });
+  }
+
+  async function initPageEnhancements() {
+    injectFriendPageShortcuts();
+    if (!state.showPageConstants) return;
+    const needsConstantReplace =
+      path === PLAY_HISTORY_PATH ||
+      path.startsWith('/maimai-mobile/record/playlogDetail/') ||
+      path.startsWith('/maimai-mobile/record/music') ||
+      path === RATING_TARGET_PATH ||
+      path.startsWith('/maimai-mobile/friend/friendGenreVs/battleStart/') ||
+      path.startsWith('/maimai-mobile/friend/friendLevelVs/battleStart/');
+    if (!needsConstantReplace) return;
+    try {
+      const region = getRegionFromOrigin();
+      const ver = await detectGameVersion();
+      state.region = region;
+      state.gameVer = ver;
+      const dbInfo = await loadSongDatabase(ver, region, null, {
+        preferredSource: state.dbSource,
+        forceRefresh: false,
+      });
+      applyDbMeta(dbInfo);
+      replacePageLevelsWithConstants(dbInfo.db, ver);
+    } catch (e) {
+      console.warn('[B50 Private] auto page constants failed:', e);
+    }
+  }
+
   async function toggleModal(open) {
     state.open = open;
     $backdrop.classList.toggle('open', open);
@@ -2545,4 +3406,5 @@
   });
 
   updateFab();
+  setTimeout(initPageEnhancements, 0);
 })();
