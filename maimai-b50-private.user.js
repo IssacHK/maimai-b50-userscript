@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         maimai DX B50 直觀檢視器 (Private)
 // @namespace    local.maimai.b50.private
-// @version      1.3.0
-// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50（含歌曲封面）、定數顯示、DXRating 配置標籤/別名/譜面詳情、名牌板與統計、以及香港/全球機舖地圖。
+// @version      1.4.0
+// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50（含歌曲封面）、定數顯示、DXRating 配置標籤/別名/譜面詳情、名牌板與統計、香港/全球機舖地圖，並適配手機橫/直向螢幕。
 // @match        https://maimaidx.jp/maimai-mobile/*
 // @match        https://maimaidx-eng.com/maimai-mobile/*
 // @grant        none
@@ -2318,23 +2318,41 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 14px 18px;
-      background: linear-gradient(90deg, rgba(30, 41, 59, 0.96), rgba(15, 23, 42, 0.96));
+      gap: 10px;
+      padding: 12px 18px;
+      background: linear-gradient(90deg, rgba(30, 41, 59, 0.98), rgba(15, 23, 42, 0.98));
       border-bottom: 1px solid rgba(148, 163, 184, 0.16);
       flex-wrap: wrap;
     }
-    .title-wrap { display: flex; align-items: center; gap: 10px; }
+    .title-wrap { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
     .title {
-      font-size: 17px;
+      font-size: 16.5px;
       font-weight: 800;
       background: linear-gradient(90deg, #38bdf8, #c084fc);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
       background-clip: text;
+      white-space: nowrap;
+    }
+    .header-rt {
+      display: none;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      white-space: nowrap;
     }
     .meta { font-size: 12px; color: #94a3b8; }
-    .header-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .header-actions { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .header-selects { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .btn-settings { display: none; }
+    .btn-settings.active { border-color: #38bdf8; color: #7dd3fc; background: rgba(56, 189, 248, 0.14); }
+    .lbl-short { display: none; }
+    .lbl-full { display: inline; }
     .db-bar {
       display: flex;
       align-items: center;
@@ -2342,7 +2360,7 @@
       gap: 8px;
       flex-wrap: wrap;
       padding: 8px 18px;
-      background: rgba(15, 23, 42, 0.92);
+      background: rgba(15, 23, 42, 0.94);
       border-bottom: 1px solid rgba(148, 163, 184, 0.14);
       font-size: 12px;
       color: #94a3b8;
@@ -2603,7 +2621,7 @@
     .card-rt-wrap { text-align: right; flex-shrink: 0; }
     .card-rt { font-size: 17px; font-weight: 900; line-height: 1; color: #7dd3fc; font-variant-numeric: tabular-nums; }
     .card-lv { font-size: 10px; color: #94a3b8; font-variant-numeric: tabular-nums; margin-top: 2px; }
-    .tbl-song-cell { display: flex; align-items: center; gap: 7px; min-width: 0; }
+    .tbl-song-cell { display: flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; }
     .tbl-cover-wrap {
       flex: 0 0 28px;
       width: 28px;
@@ -2661,13 +2679,33 @@
       user-select: none;
     }
     .toggle-label input { accent-color: #38bdf8; cursor: pointer; }
-    .table-wrap { overflow-x: auto; border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 10px; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid rgba(148, 163, 184, 0.16); border-radius: 10px; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
-    th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid rgba(148, 163, 184, 0.1); white-space: nowrap; }
-    th { background: #1e293b; color: #94a3b8; font-weight: 700; position: sticky; top: 0; }
-    tr:hover td { background: rgba(51, 65, 85, 0.35); }
+    th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid rgba(148, 163, 184, 0.12); white-space: nowrap; }
+    tbody tr:nth-child(even) td { background: rgba(30, 41, 59, 0.32); }
+    th { background: #1e293b; color: #94a3b8; font-weight: 700; position: sticky; top: 0; z-index: 1; }
+    tr:hover td { background: rgba(51, 65, 85, 0.45); }
     td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
     td.name-col { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .col-compact { display: none; }
+    .tbl-meta-line { display: inline-flex; align-items: center; gap: 3px; font-variant-numeric: tabular-nums; }
+    .tbl-score-sub { display: inline-flex; align-items: center; gap: 3px; margin-left: 3px; font-size: 10px; color: #cbd5e1; font-weight: 700; }
+    .suggest-target-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 3px;
+      padding: 3px 7px;
+      border-radius: 6px;
+      background: rgba(16, 185, 129, 0.12);
+      border: 1px solid rgba(52, 211, 153, 0.3);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+    .suggest-target-name { color: #7dd3fc; font-weight: 800; }
+    .suggest-target-delta { color: #4ade80; font-weight: 900; }
+    .suggest-target-cost { color: #cbd5e1; font-weight: 600; }
     .drawer {
       margin-top: 16px;
       background: #1e293b;
@@ -2702,6 +2740,8 @@
       text-overflow: ellipsis;
       white-space: nowrap;
       text-align: left;
+      min-width: 0;
+      flex: 1;
     }
     .tbl-song-btn:hover { color: #7dd3fc; text-decoration: underline; }
     .detail-backdrop {
@@ -2713,13 +2753,15 @@
       display: none;
       align-items: center;
       justify-content: center;
-      padding: 14px;
+      padding: max(12px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
     }
     .detail-backdrop.open { display: flex; }
     .detail-card {
       width: min(560px, 100%);
       max-height: 88vh;
+      max-height: 88dvh;
       overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
       background: #0f172a;
       border: 1px solid rgba(148, 163, 184, 0.3);
       border-radius: 16px;
@@ -2766,7 +2808,7 @@
     .badge-reg { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.35); }
     .toast {
       position: fixed;
-      top: 16px;
+      top: max(14px, env(safe-area-inset-top, 0px));
       left: 50%;
       transform: translateX(-50%);
       z-index: 2147483200;
@@ -2780,13 +2822,88 @@
       display: none;
     }
     .toast.show { display: block; }
-    @media (max-width: 640px) {
-      .backdrop { padding: 0; align-items: flex-end; }
-      .modal { border-radius: 16px 16px 0 0; max-height: 94vh; width: 100%; }
+    /* 手機橫向 / 窄高視窗（iPhone 橫屏等）與直屏統一啟用緊湊全屏 + 安全區域避開動態島 */
+    @media (max-width: 960px), (max-height: 540px) {
+      .col-wide { display: none; }
+      .col-compact { display: table-cell; }
+      table.b50-tbl th, table.b50-tbl td { padding: 5px 5px; font-size: 11.5px; }
+      table.b50-tbl th.num, table.b50-tbl td.num { width: 1%; }
+      table.b50-tbl th.col-compact, table.b50-tbl td.col-compact { width: 1%; }
+      table.b50-tbl td.name-col { width: 100%; max-width: 0; }
+      table.b50-tbl .tbl-cover-wrap { flex: 0 0 24px; width: 24px; height: 24px; }
+      table.b50-tbl .tbl-score-sub { display: flex; margin-left: 0; justify-content: flex-end; gap: 3px; line-height: 1.15; margin-top: 1px; }
+    }
+    @media (max-width: 640px), (max-height: 540px) {
+      .backdrop { padding: 0; align-items: stretch; }
+      .modal {
+        width: 100%;
+        height: 100vh;
+        height: 100dvh;
+        max-height: 100dvh;
+        border-radius: 0;
+        border: none;
+      }
+      .header {
+        padding: max(6px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) 6px max(12px, env(safe-area-inset-left, 0px));
+        gap: 6px;
+        flex-wrap: nowrap;
+      }
+      .header-rt { display: inline-flex; }
+      .header .meta { display: none; }
+      .title { font-size: 14px; }
+      .lbl-full { display: none; }
+      .lbl-short { display: inline; }
+      .btn-settings { display: inline-flex; padding: 5px 8px; }
+      .header .btn { padding: 5px 9px; font-size: 11.5px; }
+      .btn-close { width: 28px; height: 28px; font-size: 16px; }
+      .header-selects { display: none; width: 100%; order: 3; }
+      .modal.settings-open .header { flex-wrap: wrap; }
+      .modal.settings-open .header-selects { display: flex; padding-top: 4px; }
+      .db-bar {
+        display: none;
+        padding: 7px max(12px, env(safe-area-inset-right, 0px)) 7px max(12px, env(safe-area-inset-left, 0px));
+        font-size: 11px;
+      }
+      .modal.settings-open .db-bar { display: flex; }
+      .body {
+        padding: 8px max(12px, env(safe-area-inset-right, 0px)) max(14px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+        -webkit-overflow-scrolling: touch;
+      }
+      .stats-grid { gap: 6px; margin-bottom: 8px; }
+      .stat-card { padding: 7px 9px; border-radius: 9px; }
+      .stat-val { font-size: 17px; }
+      .stat-label { font-size: 10px; margin-bottom: 1px; }
+      .stat-sub { font-size: 10px; }
+      .toolbar { gap: 6px; margin-bottom: 8px; }
+      .tabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; width: 100%; padding-bottom: 2px; }
+      .tabs::-webkit-scrollbar { display: none; }
+      .tab { flex-shrink: 0; padding: 5px 10px; font-size: 11.5px; }
+      .subtabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
+      .subtabs::-webkit-scrollbar { display: none; }
+      .subtab { flex-shrink: 0; }
+      .section-head { margin: 8px 0 6px; }
+      .section-title { font-size: 12.5px; }
+      .section-sub { font-size: 11px; }
+      .detail-card { padding: 12px 14px 16px; max-height: 92dvh; }
+    }
+    @media (max-height: 540px) and (orientation: landscape) {
+      /* 橫屏手機動態島／圓角額外留白，即使系統回傳 0 inset 都唔會貼邊 */
+      .header, .db-bar, .body {
+        padding-left: max(16px, env(safe-area-inset-left, 0px));
+        padding-right: max(16px, env(safe-area-inset-right, 0px));
+      }
+      .stats-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+      .arcades-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+      .song-card { padding: 6px 8px; gap: 8px; }
+      .cover-wrap { flex: 0 0 46px; width: 46px; height: 46px; }
+      .card-rt { font-size: 15px; }
+      .plate-card table th, .plate-card table td { padding: 4px 5px; font-size: 11px; }
+    }
+    @media (max-width: 640px) and (orientation: portrait) {
       .cards-grid, .arcades-grid { grid-template-columns: 1fr; }
       .note-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
       .detail-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .stat-val { font-size: 20px; }
     }
   `;
 
@@ -2858,6 +2975,7 @@
     arcadeSearch: '',
     userCoords: null,
     gpsLoading: false,
+    settingsOpen: false,
   };
 
   // 只從本地讀快取（唔會發網絡請求）
@@ -2897,7 +3015,7 @@
       <span class="fab-rt" id="fab-rt"></span>
     </button>
     <div class="backdrop" id="backdrop">
-      <div class="modal" role="dialog" aria-modal="true" aria-label="maimai DX B50">
+      <div class="modal" id="modal" role="dialog" aria-modal="true" aria-label="maimai DX B50">
         <div class="header" id="header"></div>
         <div class="db-bar" id="db-bar"></div>
         <div class="body" id="body"></div>
@@ -2912,6 +3030,7 @@
   const $fab = shadow.getElementById('fab');
   const $fabRt = shadow.getElementById('fab-rt');
   const $backdrop = shadow.getElementById('backdrop');
+  const $modal = shadow.getElementById('modal');
   const $header = shadow.getElementById('header');
   const $dbBar = shadow.getElementById('db-bar');
   const $body = shadow.getElementById('body');
@@ -3573,6 +3692,56 @@
     </div>`;
   }
 
+  function formatShortTarget(name) {
+    const s = String(name || '');
+    const m = s.match(/\(([^)]+)\)/);
+    return m ? m[1] : s;
+  }
+
+  function renderSuggestCard(r, displayIdx) {
+    const color = DIFF_COLORS[r.difficulty] || '#a855f7';
+    const ctBadge =
+      r.chartType === ChartType.DX
+        ? '<span class="badge badge-dx">DX</span>'
+        : '<span class="badge badge-std">STD</span>';
+    const fcapBadge = r.fcap
+      ? `<span class="badge ${r.fcap.includes('AP') ? 'badge-ap' : 'badge-fc'}">${esc(r.fcap)}</span>`
+      : '';
+    const recKey = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+    displayedRecordsMap.set(recKey, r);
+    const shortTarget = formatShortTarget(r.target.name);
+    const costStr = `+${r.target.cost > 0 && r.target.cost < 0.01 ? r.target.cost.toFixed(4) : r.target.cost.toFixed(2)}%`;
+    return `<div class="song-card" role="button" tabindex="0" data-detail-key="${esc(recKey)}" style="--diff-color:${color}" title="點擊睇譜面詳情（${esc(r.songName)}）">
+      ${renderCoverHtml(r, false)}
+      <div class="card-main">
+        <div class="card-top">
+          <span class="card-rank">#${displayIdx}</span>
+          <div class="badges">
+            ${ctBadge}
+            <span class="badge badge-diff">${esc(DIFF_SHORT[r.difficulty])}</span>
+            <span class="badge" style="background:#0f172a;color:#cbd5e1;border:1px solid #334155">${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</span>
+            ${fcapBadge}
+          </div>
+        </div>
+        <div class="card-name" title="${esc(r.songName)}">${esc(r.songName)}</div>
+        <div class="card-bottom">
+          <div>
+            <span class="card-achv">${r.achievement.toFixed(4)}%</span>
+            <span class="card-rank-title">${esc(r.rankTitle)}</span>
+          </div>
+          <div class="card-rt-wrap">
+            <div class="card-rt" style="font-size:15px">${r.intRating}${r.apBonus ? '<span style="font-size:9.5px;color:#fde047;margin-left:1px">+1</span>' : ''}</div>
+          </div>
+        </div>
+        <div class="suggest-target-row" title="目標：${esc(r.target.name)}，需升 +${r.target.cost.toFixed(r.target.name === 'AP' ? 2 : 4)}%">
+          <span class="suggest-target-name">→ ${esc(shortTarget)}</span>
+          <span class="suggest-target-delta">+${r.target.delta} R</span>
+          <span class="suggest-target-cost">${costStr}</span>
+        </div>
+      </div>
+    </div>`;
+  }
+
   function renderTable(list, isSuggest = false) {
     if (!list.length) {
       return '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的歌曲。</div>';
@@ -3582,43 +3751,60 @@
         const recKey = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
         displayedRecordsMap.set(recKey, r);
         const color = DIFF_COLORS[r.difficulty] || '#a855f7';
+        const ctBadge = `<span class="badge ${r.chartType === ChartType.DX ? 'badge-dx' : 'badge-std'}">${esc(getChartTypeName(r.chartType))}</span>`;
         const fcapBadge = r.fcap
           ? `<span class="badge ${r.fcap.includes('AP') ? 'badge-ap' : 'badge-fc'}">${esc(r.fcap)}</span>`
           : r.fcapUnknown
             ? '<span style="color:#fcd34d" title="對象曲清單無 AP/FC 資料">?</span>'
             : '-';
+        const compactFcap = r.fcap
+          ? `<span class="badge ${r.fcap.includes('AP') ? 'badge-ap' : 'badge-fc'}" style="font-size:9px;padding:0 3px">${esc(r.fcap)}</span>`
+          : '';
+        const shortTarget = isSuggest ? formatShortTarget(r.target.name) : '';
+        const compactCost = isSuggest
+          ? `+${r.target.cost > 0 && r.target.cost < 0.01 ? r.target.cost.toFixed(4) : r.target.cost.toFixed(2)}%`
+          : '';
+        const wideCost = isSuggest
+          ? `+${r.target.cost.toFixed(r.target.name === 'AP' ? 2 : 4)}%`
+          : '';
         const extra = isSuggest
-          ? `<td class="num" style="color:#7dd3fc;font-weight:700">${esc(r.target.name)}</td>
+          ? `<td class="num col-wide" style="color:#7dd3fc;font-weight:700">${esc(r.target.name)}</td>
+             <td class="num col-compact" style="color:#7dd3fc;font-weight:800" title="${esc(r.target.name)}">${esc(shortTarget)}</td>
              <td class="num" style="color:#4ade80;font-weight:800">+${r.target.delta}</td>
-             <td class="num">+${r.target.cost.toFixed(r.target.name === 'AP' ? 2 : 4)}%</td>`
-          : `<td class="num">${r.version >= 0 ? esc(getVersionName(r.version)) : '?'}</td>`;
+             <td class="num col-wide">${wideCost}</td>
+             <td class="num col-compact" title="${wideCost}">${compactCost}</td>`
+          : `<td class="num col-wide">${r.version >= 0 ? esc(getVersionName(r.version)) : '?'}</td>`;
         return `<tr>
           <td class="num">${r.rankNo || i + 1}</td>
           <td class="name-col" title="${esc(r.songName)}"><div class="tbl-song-cell">${renderCoverHtml(r, true)}<button type="button" class="tbl-song-btn" data-detail-key="${esc(recKey)}">${esc(r.songName)}</button></div></td>
-          <td><span class="badge ${r.chartType === ChartType.DX ? 'badge-dx' : 'badge-std'}">${esc(getChartTypeName(r.chartType))}</span></td>
-          <td style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</td>
-          <td class="num">${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</td>
-          <td class="num">${r.achievement.toFixed(4)}%</td>
-          <td>${esc(r.rankTitle)}</td>
-          <td>${fcapBadge}</td>
-          <td class="num" style="color:#7dd3fc;font-weight:800">${r.intRating}${r.apBonus ? ' (+1)' : ''}</td>
+          <td class="col-wide">${ctBadge}</td>
+          <td class="col-wide" style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</td>
+          <td class="num col-wide">${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</td>
+          <td class="col-compact"><span class="tbl-meta-line">${ctBadge}<span style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</span><span>${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</span></span></td>
+          <td class="num col-wide">${r.achievement.toFixed(4)}%</td>
+          <td class="col-wide">${esc(r.rankTitle)}</td>
+          <td class="col-wide">${fcapBadge}</td>
+          <td class="num col-compact"><div>${r.achievement.toFixed(isSuggest ? 2 : 4)}%</div><div class="tbl-score-sub"><span>${esc(r.rankTitle)}</span>${compactFcap}</div></td>
+          <td class="num" style="color:#7dd3fc;font-weight:800">${r.intRating}${r.apBonus ? '<span class="col-wide"> (+1)</span><span class="col-compact" style="color:#fde047;font-size:9px">+1</span>' : ''}</td>
           ${extra}
         </tr>`;
       })
       .join('');
 
-    return `<div class="table-wrap"><table>
+    return `<div class="table-wrap"><table class="b50-tbl">
       <thead><tr>
         <th class="num">#</th>
         <th>歌曲</th>
-        <th>類型</th>
-        <th>難度</th>
-        <th class="num">定數</th>
-        <th class="num">達成率</th>
-        <th>評價</th>
-        <th>FC/AP</th>
+        <th class="col-wide">類型</th>
+        <th class="col-wide">難度</th>
+        <th class="num col-wide">定數</th>
+        <th class="col-compact">譜面</th>
+        <th class="num col-wide">達成率</th>
+        <th class="col-wide">評價</th>
+        <th class="col-wide">FC/AP</th>
+        <th class="num col-compact">成績</th>
         <th class="num">R 值</th>
-        ${isSuggest ? '<th class="num">目標</th><th class="num">升分</th><th class="num">距離</th>' : '<th class="num">版本</th>'}
+        ${isSuggest ? '<th class="num col-wide">目標</th><th class="num col-compact">目標</th><th class="num">升分</th><th class="num col-wide">距離</th><th class="num col-compact">距離</th>' : '<th class="num col-wide">版本</th>'}
       </tr></thead>
       <tbody>${rows}</tbody>
     </table></div>`;
@@ -3638,27 +3824,46 @@
       : '';
     const isFriendMode = state.mode === 'friend' && state.selectedFriend;
     const activeTime = isFriendMode ? state.friendTimestamp : state.timestamp;
+    const activeRatingData = isFriendMode ? state.friendRatingData : state.ratingData;
+    const headerRtHtml =
+      activeRatingData && typeof activeRatingData.total === 'number'
+        ? `<span class="header-rt">R ${activeRatingData.total}</span>`
+        : '';
+
+    $modal.classList.toggle('settings-open', Boolean(state.settingsOpen));
 
     $header.innerHTML = `
       <div class="title-wrap">
-        <span class="title">maimai DX B50 檢視器</span>
+        <span class="title"><span class="lbl-full">maimai DX B50 檢視器</span><span class="lbl-short">maimai B50</span></span>
+        ${headerRtHtml}
         <span class="meta">${activeTime ? `更新：${esc(formatTime(activeTime))}` : '尚未擷取'}</span>
       </div>
       <div class="header-actions">
+        <button type="button" class="btn btn-settings ${state.settingsOpen ? 'active' : ''}" id="btn-settings" title="展開/收合區服、版本同定數設定">⚙️</button>
+        <button type="button" class="btn btn-primary" id="btn-fetch" ${state.loading ? 'disabled' : ''}>
+          ${state.loading ? '擷取中...' : state.rawRecords.length ? `<span class="lbl-full">${isFriendMode ? '↻ 擷取自己' : '↻ 重新擷取'}</span><span class="lbl-short">↻ 重抓</span>` : `<span class="lbl-full">🚀 立即擷取</span><span class="lbl-short">🚀 擷取</span>`}
+        </button>
+        <button type="button" class="btn btn-close" id="btn-close" title="關閉 (Esc)">×</button>
+      </div>
+      <div class="header-selects">
         <select id="sel-region" title="區服">
           <option value="intl" ${state.region === 'intl' ? 'selected' : ''}>國際版 (INTL)</option>
           <option value="jp" ${state.region === 'jp' ? 'selected' : ''}>日本版 (JP)</option>
         </select>
         <select id="sel-ver" title="計分版本">${extraVerOpt}${versionOptions}</select>
-        <button type="button" class="btn btn-primary" id="btn-fetch" ${state.loading ? 'disabled' : ''}>
-          ${state.loading ? '擷取中...' : state.rawRecords.length ? (isFriendMode ? '↻ 擷取自己' : '↻ 重新擷取') : '🚀 立即擷取'}
-        </button>
-        <button type="button" class="btn btn-close" id="btn-close" title="關閉 (Esc)">×</button>
       </div>
     `;
 
     shadow.getElementById('btn-fetch').onclick = () => runFullFetch();
     shadow.getElementById('btn-close').onclick = () => toggleModal(false);
+    const $setBtn = shadow.getElementById('btn-settings');
+    if ($setBtn) {
+      $setBtn.onclick = () => {
+        state.settingsOpen = !state.settingsOpen;
+        $modal.classList.toggle('settings-open', state.settingsOpen);
+        $setBtn.classList.toggle('active', state.settingsOpen);
+      };
+    }
     shadow.getElementById('sel-region').onchange = (e) => {
       state.region = e.target.value;
       ensureDbAndRecalc(true);
@@ -3894,7 +4099,7 @@
           <option value="level" ${state.sortBy === 'level' ? 'selected' : ''}>按定數排序</option>
           <option value="achv" ${state.sortBy === 'achv' ? 'selected' : ''}>按達成率排序</option>
         </select>` : ''}
-        ${state.tab !== 'suggest' ? `<button type="button" class="btn" id="btn-view">${state.viewMode === 'cards' ? '☰ 表格' : '⊞ 卡片'}</button>` : ''}
+        <button type="button" class="btn" id="btn-view">${state.viewMode === 'cards' ? '☰ 表格' : '⊞ 卡片'}</button>
         ${!state.dxrMeta ? `<button type="button" class="btn" id="btn-load-dxr-meta" ${state.dxrMetaLoading ? 'disabled' : ''} title="懶載入 DXRating 譜面配置標籤、別名同物量資料">${state.dxrMetaLoading ? '載入標籤中...' : '🏷️ 載入標籤/別名'}</button>` : ''}
       </div>` : ''}
     </div>`);
@@ -4605,26 +4810,37 @@
           : renderTable(list.slice(0, 400))
       );
     } else if (state.tab === 'suggest') {
+      const sortSug = (arr) =>
+        filterAndSort(arr, true).sort(
+          (a, b) =>
+            b.target.delta / b.target.cost - a.target.delta / a.target.cost ||
+            b.target.delta - a.target.delta ||
+            b.level - a.level
+        );
+      const newSug = sortSug(d.newCandidates);
+      const oldSug = sortSug(d.oldCandidates);
       out.push(`<div class="section-head">
-        <span class="section-title">新曲 B15 推分建議（性價比最高前 25 首）</span>
-        <span class="section-sub">依「升分 ÷ 達成率差距」排序</span>
+        <span class="section-title">新曲 B15 推分建議（性價比前 25 首）</span>
+        <span class="section-sub">依「升分 ÷ 差距」排序</span>
       </div>`);
-      out.push(renderTable(filterAndSort(d.newCandidates, true).sort(
-        (a, b) =>
-          b.target.delta / b.target.cost - a.target.delta / a.target.cost ||
-          b.target.delta - a.target.delta ||
-          b.level - a.level
-      ), true));
-      out.push(`<div class="section-head" style="margin-top:18px">
-        <span class="section-title">舊曲 B35 推分建議（性價比最高前 25 首）</span>
-        <span class="section-sub">依「升分 ÷ 達成率差距」排序</span>
+      out.push(
+        state.viewMode === 'cards'
+          ? newSug.length
+            ? `<div class="cards-grid">${newSug.map((r, i) => renderSuggestCard(r, r.rankNo || i + 1)).join('')}</div>`
+            : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的歌曲。</div>'
+          : renderTable(newSug, true)
+      );
+      out.push(`<div class="section-head" style="margin-top:16px">
+        <span class="section-title">舊曲 B35 推分建議（性價比前 25 首）</span>
+        <span class="section-sub">依「升分 ÷ 差距」排序</span>
       </div>`);
-      out.push(renderTable(filterAndSort(d.oldCandidates, true).sort(
-        (a, b) =>
-          b.target.delta / b.target.cost - a.target.delta / a.target.cost ||
-          b.target.delta - a.target.delta ||
-          b.level - a.level
-      ), true));
+      out.push(
+        state.viewMode === 'cards'
+          ? oldSug.length
+            ? `<div class="cards-grid">${oldSug.map((r, i) => renderSuggestCard(r, r.rankNo || i + 1)).join('')}</div>`
+            : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的歌曲。</div>'
+          : renderTable(oldSug, true)
+      );
     }
     $res.innerHTML = out.join('');
   }
