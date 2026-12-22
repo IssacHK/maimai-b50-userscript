@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         maimai DX B50 直觀檢視器 (Private)
 // @namespace    local.maimai.b50.private
-// @version      1.2.0
-// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50（含歌曲封面）、頁面 LEVEL 自動轉譜面定數，支援 magic.json → DXRating v1 → otoge-db 自動備援。
+// @version      1.3.0
+// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50（含歌曲封面）、定數顯示、DXRating 配置標籤/別名/譜面詳情、名牌板與統計、以及香港/全球機舖地圖。
 // @match        https://maimaidx.jp/maimai-mobile/*
 // @match        https://maimaidx-eng.com/maimai-mobile/*
 // @grant        none
@@ -40,6 +40,7 @@
   const STORAGE_PREFIX = 'mai_b50_private_v1_';
   const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 小時
   const FETCH_DELAY_MS = 120; // 請求之間留少少間隔，避免短時間狂敲伺服器
+  const MAX_AUX_CACHE_BYTES = 1.2 * 1024 * 1024; // 輔助快取上限 ~1.2 MB，避免爆 Safari localStorage 配額
 
   const NUM_TOP_NEW = 15;
   const NUM_TOP_OLD = 35;
@@ -56,6 +57,66 @@
   const DIFF_TEXT = ['BASIC', 'ADVANCED', 'EXPERT', 'MASTER', 'Re:MASTER', 'UTAGE'];
   const DIFF_SHORT = ['BAS', 'ADV', 'EXP', 'MAS', 'ReM', 'UTG'];
   const DIFF_COLORS = ['#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#e879f9', '#ec4899'];
+
+  // DX 星星門檻（✦1–✦5 為遊戲內官方標準；✦6/✦7 為社群進階分級）
+  const DX_STAR_DEFS = [
+    { stars: 7, minRatio: 1.0, label: '✦7 (100%)', color: '#f472b6' },
+    { stars: 6, minRatio: 0.99, label: '✦6 (99%+)', color: '#c084fc' },
+    { stars: 5, minRatio: 0.97, label: '✦5 (97%+)', color: '#fbbf24' },
+    { stars: 4, minRatio: 0.95, label: '✦4 (95%+)', color: '#fb923c' },
+    { stars: 3, minRatio: 0.93, label: '✦3 (93%+)', color: '#38bdf8' },
+    { stars: 2, minRatio: 0.9, label: '✦2 (90%+)', color: '#4ade80' },
+    { stars: 1, minRatio: 0.85, label: '✦1 (85%+)', color: '#94a3b8' },
+    { stars: 0, minRatio: 0.0, label: '未達 ✦1 (<85%)', color: '#475569' },
+  ];
+
+  // 名牌板版本前綴（0+1 = 真、<=12 = 舞；v27 MAGiCAL 暫不估漢字）
+  const PLATE_PREFIX = {
+    1: '真',
+    2: '超',
+    3: '檄',
+    4: '橙',
+    5: '暁',
+    6: '桃',
+    7: '櫻',
+    8: '紫',
+    9: '菫',
+    10: '白',
+    11: '雪',
+    12: '輝',
+    13: '熊',
+    14: '華',
+    15: '爽',
+    16: '煌',
+    17: '宙',
+    18: '星',
+    19: '祭',
+    20: '祝',
+    21: '双',
+    22: '宴',
+    23: '鏡',
+    24: '彩',
+    25: '丸',
+    26: '廻',
+  };
+
+  // 機舖地圖常用地區標籤
+  const COUNTRY_LABELS = {
+    HK: '香港 (HK)',
+    TW: '台灣 (TW)',
+    JP: '日本 (JP)',
+    SG: '新加坡 (SG)',
+    MY: '馬來西亞 (MY)',
+    CN: '中國內地 (CN)',
+    KR: '韓國 (KR)',
+    US: '美國 (US)',
+    AU: '澳洲 (AU)',
+    PH: '菲律賓 (PH)',
+    ID: '印尼 (ID)',
+    VN: '越南 (VN)',
+    ALL: '全部地區',
+  };
+  const COUNTRY_PRIORITY = ['HK', 'TW', 'JP', 'SG', 'MY', 'CN', 'KR', 'US', 'AU', 'PH', 'ID', 'VN'];
 
   // 擷取順序：高難度優先
   const SELF_SCORE_URLS = [
@@ -142,6 +203,7 @@
   const DXRATING_API_URL = 'https://miruku.dxrating.net/api/v1/dxdata';
   const DXRATING_GITHUB_URL =
     'https://raw.githubusercontent.com/gekichumai/dxrating/main/packages/dxdata/dxdata.json';
+  const DXRATING_ARCADES_URL = 'https://miruku.dxrating.net/api/v1/arcades/venues';
   const OTOGE_DB_URLS = {
     jp: 'https://raw.githubusercontent.com/zvuc/otoge-db/main/maimai/data/music-ex.json',
     intl: 'https://raw.githubusercontent.com/zvuc/otoge-db/main/maimai/data/music-ex-intl.json',
@@ -602,6 +664,171 @@
     };
   }
 
+  function pickLocalized(obj) {
+    if (!obj || typeof obj !== 'object') return '';
+    return obj['zh-Hans'] || obj.ja || obj.en || Object.values(obj).find((v) => typeof v === 'string') || '';
+  }
+
+  function formatTagDescHtml(rawStr) {
+    if (!rawStr) return '';
+    // 先 HTML escape 再處理 markdown 刪除線同換行，避免 XSS
+    return esc(rawStr)
+      .replace(/~~([^~]+)~~/g, '<del class="tag-del">$1</del>')
+      .replace(/\n+/g, '<br/>');
+  }
+
+  function saveCachedWithSizeGuard(key, data, ttlMs = CACHE_TTL_MS, maxBytes = MAX_AUX_CACHE_BYTES) {
+    try {
+      const payload = JSON.stringify({ data, expireAt: Date.now() + ttlMs });
+      if (payload.length > maxBytes) {
+        console.warn(`[B50 Private] skipping localStorage cache for ${key} (${Math.round(payload.length / 1024)} KB > limit)`);
+        return false;
+      }
+      localStorage.setItem(STORAGE_PREFIX + key, payload);
+      return true;
+    } catch (e) {
+      console.warn('[B50 Private] localStorage write failed:', e);
+      return false;
+    }
+  }
+
+  function extractDxrMeta(raw) {
+    const tagGroups = {};
+    for (const g of raw?.tagGroups || []) {
+      if (g?.id === undefined) continue;
+      tagGroups[g.id] = {
+        name: pickLocalized(g.localized_name) || `Group ${g.id}`,
+        color: typeof g.color === 'string' && /^#[0-9a-f]{3,8}$/i.test(g.color) ? g.color : '#7dd3fc',
+      };
+    }
+
+    const tags = {};
+    for (const t of raw?.tags || []) {
+      if (t?.id === undefined) continue;
+      tags[t.id] = {
+        name: pickLocalized(t.localized_name) || `Tag ${t.id}`,
+        desc: pickLocalized(t.localized_description) || '',
+        groupId: t.group_id,
+      };
+    }
+
+    const songsById = new Map();
+    for (const s of raw?.songs || []) {
+      if (s?.id) songsById.set(s.id, s);
+    }
+
+    const diffToIdx = {
+      basic: Difficulty.BASIC,
+      advanced: Difficulty.ADVANCED,
+      expert: Difficulty.EXPERT,
+      master: Difficulty.MASTER,
+      remaster: Difficulty.ReMASTER,
+    };
+
+    const tagByKey = Object.create(null);
+    for (const ts of raw?.tagSongs || []) {
+      const song = songsById.get(ts?.song_id);
+      if (!song) continue;
+      if (ts.sheet_type !== 'dx' && ts.sheet_type !== 'std') continue;
+      const diffIdx = diffToIdx[ts.sheet_difficulty];
+      if (diffIdx === undefined || ts.tag_id === undefined) continue;
+      const dx = ts.sheet_type === 'dx' ? ChartType.DX : ChartType.STANDARD;
+      const k = getSongKey(normalizeSongName(song.title), song.category || '', dx, diffIdx);
+      if (!tagByKey[k]) tagByKey[k] = [];
+      if (!tagByKey[k].includes(ts.tag_id)) tagByKey[k].push(ts.tag_id);
+    }
+
+    // Tuple: [total, tap, hold, slide, touch, break, designer, bpm, releaseDate, tagIds?]
+    const sheetMeta = Object.create(null);
+    for (const song of raw?.songs || []) {
+      const name = normalizeSongName(song.title);
+      const genre = song.category || '';
+      const bpm = typeof song.bpm === 'number' && song.bpm > 0 ? song.bpm : 0;
+      for (const sh of song.sheets || []) {
+        if (sh.type !== 'dx' && sh.type !== 'std') continue;
+        const diffIdx = diffToIdx[sh.difficulty];
+        if (diffIdx === undefined) continue;
+        const dx = sh.type === 'dx' ? ChartType.DX : ChartType.STANDARD;
+        const k = getSongKey(name, genre, dx, diffIdx);
+        const nc = sh.noteCounts || {};
+        const total = nc.total || 0;
+        const tap = nc.tap || 0;
+        const hold = nc.hold || 0;
+        const slide = nc.slide || 0;
+        const touch = nc.touch || 0;
+        const brk = nc.break || 0;
+        const designer = sh.noteDesigner || '';
+        const releaseDate = sh.releaseDate || '';
+        const tagIds = tagByKey[k] || null;
+        if (!total && !designer && !bpm && !releaseDate && !tagIds) continue;
+        sheetMeta[k] = tagIds
+          ? [total, tap, hold, slide, touch, brk, designer, bpm, releaseDate, tagIds]
+          : [total, tap, hold, slide, touch, brk, designer, bpm, releaseDate];
+      }
+    }
+
+    const aliasesBySong = Object.create(null);
+    for (const al of raw?.aliases || []) {
+      const song = songsById.get(al?.song_id);
+      if (!song || !al?.name) continue;
+      const name = normalizeSongName(song.title);
+      const alias = String(al.name).trim();
+      if (!name || !alias) continue;
+      if (!aliasesBySong[name]) aliasesBySong[name] = [];
+      if (!aliasesBySong[name].includes(alias)) aliasesBySong[name].push(alias);
+    }
+
+    return {
+      tagGroups,
+      tags,
+      sheetMeta,
+      aliasesBySong,
+      updatedAt: raw?.updatedAt || raw?.updateTime || null,
+      fetchedAt: Date.now(),
+    };
+  }
+
+  function extractArcades(raw) {
+    const items = Array.isArray(raw) ? raw : Array.isArray(raw?.items) ? raw.items : [];
+    const venues = [];
+    for (const v of items) {
+      if (!v || !v.name) continue;
+      const insts = (v.installations || []).filter((i) => i && i.gameId === 'maimai');
+      if (!insts.length) continue;
+      const machineSum = insts.reduce((acc, i) => acc + (Number(i.machineCount) || 0), 0);
+      const latestObs = insts.reduce((acc, i) => {
+        const d = String(i.observedAt || '').slice(0, 10);
+        return d > acc ? d : acc;
+      }, '');
+      const regSet = Array.from(new Set(insts.map((i) => i.region).filter(Boolean)));
+      const la = typeof v.latitude === 'number' ? Math.round(v.latitude * 1e5) / 1e5 : null;
+      const lo = typeof v.longitude === 'number' ? Math.round(v.longitude * 1e5) / 1e5 : null;
+      venues.push({
+        n: String(v.name),
+        c: String(v.countryCode || 'OTHER').toUpperCase(),
+        r: String(v.region || ''),
+        a: String(v.address || ''),
+        la,
+        lo,
+        m: machineSum > 0 ? machineSum : null,
+        t: latestObs,
+        rg: regSet.join('/'),
+      });
+    }
+    return { venues, fetchedAt: Date.now() };
+  }
+
+  function haversineKm(lat1, lon1, lat2, lon2) {
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const R = 6371;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a =
+      Math.sin(dLat / 2) ** 2 +
+      Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  }
+
   function normalizeFromOtogeDb(raw, gameVer) {
     const stdKeys = ['lev_bas', 'lev_adv', 'lev_exp', 'lev_mas', 'lev_remas'];
     const dxKeys = ['dx_lev_bas', 'dx_lev_adv', 'dx_lev_exp', 'dx_lev_mas', 'dx_lev_remas'];
@@ -701,6 +928,14 @@
     const normalized = normalizeFromDxRating(raw, region);
     if (!normalized.songs.length) {
       throw new Error('DXRating 曲庫解析失敗或為空');
+    }
+    // 順便抽取並快取 DXRating 配置標籤、別名與譜面詳細資料，避免重複下載
+    try {
+      const meta = extractDxrMeta(raw);
+      saveCachedWithSizeGuard('src_dxr_meta_v1', meta);
+      if (typeof state === 'object' && state) state.dxrMeta = meta;
+    } catch (e) {
+      console.warn('[B50 Private] extractDxrMeta failed:', e);
     }
     const payload = {
       source: 'dxrating',
@@ -1686,6 +1921,291 @@
   }
 
   // =========================================================================
+  // 個人統計：名牌板（Plates）、等級×評價矩陣、DX 星星、配置標籤強弱
+  // =========================================================================
+
+  function getDxStars(ratio) {
+    if (typeof ratio !== 'number' || Number.isNaN(ratio)) return 0;
+    for (const def of DX_STAR_DEFS) {
+      if (ratio >= def.minRatio) return def.stars;
+    }
+    return 0;
+  }
+
+  function getOfficialLevelBucket(absLv, gameVer) {
+    const val = Math.abs(Number(absLv) || 0);
+    if (val <= 0) return null;
+    const base = Math.floor(val + 1e-6);
+    const frac = val - base;
+    const plusThreshold = gameVer > GameVersion.BUDDiES ? 0.6 : 0.7;
+    if (base >= 15) return '15';
+    return frac >= plusThreshold - 1e-4 ? `${base}+` : `${base}`;
+  }
+
+  function getPlateOptions(maxVer) {
+    const opts = [{ key: 'mai', label: '舞（maimai～FiNALE，含 Re:M）' }];
+    const top = Math.max(LATEST_DB_VERSION, maxVer || LATEST_DB_VERSION);
+    for (let v = top; v >= 1; v--) {
+      if (v === 1) {
+        opts.push({ key: '1', label: '真（maimai + PLUS）' });
+      } else if (PLATE_PREFIX[v]) {
+        opts.push({ key: String(v), label: `${PLATE_PREFIX[v]}（${getVersionName(v)}）` });
+      } else {
+        opts.push({ key: String(v), label: `${getVersionName(v)}（v${v}）` });
+      }
+    }
+    return opts;
+  }
+
+  function getPlateShortTitle(plateKey) {
+    if (plateKey === 'mai') return '舞';
+    const v = parseInt(plateKey, 10);
+    return PLATE_PREFIX[v] || getVersionName(v);
+  }
+
+  function matchPlateRecords(baseDb, records, region, gameVer, plateKey) {
+    const removed = new Set(getRemovedSongs(region, gameVer));
+    const bestByKey = new Map();
+    for (const r of records || []) {
+      const k = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+      const prev = bestByKey.get(k);
+      if (!prev || r.achievement > prev.achievement) {
+        bestByKey.set(k, r);
+      }
+    }
+
+    const isMai = plateKey === 'mai';
+    const targetVer = isMai ? -1 : parseInt(plateKey, 10);
+    const diffs = isMai ? [0, 1, 2, 3, 4] : [0, 1, 2, 3];
+    const items = [];
+    const seen = new Set();
+
+    const scanMap = (map) => {
+      if (!map) return;
+      map.forEach((song) => {
+        if (!song || !song.name || removed.has(song.name)) return;
+        const inVer = isMai
+          ? song.debut >= 0 && song.debut <= 12
+          : targetVer === 1
+            ? song.debut === 0 || song.debut === 1
+            : song.debut === targetVer;
+        if (!inVer) return;
+        for (const diff of diffs) {
+          const rawLv = song.lv?.[diff];
+          if (typeof rawLv !== 'number' || rawLv === 0) continue;
+          const k = getSongKey(song.name, song.genre, song.dx, diff);
+          if (seen.has(k)) continue;
+          seen.add(k);
+          const rec = bestByKey.get(k) || null;
+          items.push({
+            key: k,
+            songName: song.name,
+            genre: song.genre || '',
+            chartType: song.dx,
+            difficulty: diff,
+            level: Math.abs(rawLv),
+            isEstimated: rawLv < 0,
+            debut: song.debut,
+            rec,
+            achv: rec ? rec.achievement : 0,
+            fcap: rec ? rec.fcap : null,
+            sync: rec ? rec.sync : null,
+          });
+        }
+      });
+    };
+
+    if (baseDb) {
+      scanMap(baseDb.standardMap);
+      scanMap(baseDb.dxMap);
+    }
+
+    const criteria = [
+      { id: 'clear', label: 'CLEAR (80%+)', check: (it) => it.achv >= 80 },
+      { id: 'fc', label: '極 (FC)', check: (it) => ['FC', 'FC+', 'AP', 'AP+'].includes(it.fcap) },
+      { id: 'sss', label: '将 (SSS)', check: (it) => it.achv >= 100 },
+      { id: 'ap', label: '神 (AP)', check: (it) => ['AP', 'AP+'].includes(it.fcap) },
+      { id: 'fsd', label: '舞舞 (FSD)', check: (it) => ['FSD', 'FSD+'].includes(it.sync) },
+    ];
+
+    const total = items.length;
+    const summary = criteria.map((c) => {
+      const done = items.reduce((acc, it) => acc + (c.check(it) ? 1 : 0), 0);
+      return { id: c.id, label: c.label, done, total, pct: total ? (done / total) * 100 : 0 };
+    });
+
+    return { items, total, summary, criteria, diffs };
+  }
+
+  function computeLevelRankMatrix(baseDb, records, region, gameVer, showLowLevels) {
+    const order = showLowLevels
+      ? ['15', '14+', '14', '13+', '13', '12+', '12', '11+', '11', '10+', '10', '9+', '9', '8+', '8', '7+', '7']
+      : ['15', '14+', '14', '13+', '13', '12+', '12'];
+    const rowMap = new Map();
+    for (const b of order) {
+      rowMap.set(b, {
+        bucket: b,
+        total: 0,
+        played: 0,
+        sssp: 0,
+        sss: 0,
+        ssp: 0,
+        ss: 0,
+        sp: 0,
+        s: 0,
+        ap: 0,
+        fc: 0,
+      });
+    }
+
+    const removed = new Set(getRemovedSongs(region, gameVer));
+    if (baseDb) {
+      const seenDb = new Set();
+      const scan = (map) => {
+        map.forEach((song) => {
+          if (!song || !song.name || removed.has(song.name)) return;
+          for (let d = 0; d < Math.min(5, (song.lv || []).length); d++) {
+            const rawLv = song.lv[d];
+            if (typeof rawLv !== 'number' || rawLv === 0) continue;
+            const k = getSongKey(song.name, song.genre, song.dx, d);
+            if (seenDb.has(k)) continue;
+            seenDb.add(k);
+            const b = getOfficialLevelBucket(rawLv, gameVer);
+            if (b && rowMap.has(b)) rowMap.get(b).total++;
+          }
+        });
+      };
+      scan(baseDb.standardMap);
+      scan(baseDb.dxMap);
+    }
+
+    for (const r of records || []) {
+      const b = getOfficialLevelBucket(r.level, gameVer);
+      if (!b || !rowMap.has(b)) continue;
+      const row = rowMap.get(b);
+      row.played++;
+      if (r.achievement >= 100.5) row.sssp++;
+      if (r.achievement >= 100.0) row.sss++;
+      if (r.achievement >= 99.5) row.ssp++;
+      if (r.achievement >= 99.0) row.ss++;
+      if (r.achievement >= 98.0) row.sp++;
+      if (r.achievement >= 97.0) row.s++;
+      if (['AP', 'AP+'].includes(r.fcap)) row.ap++;
+      if (['FC', 'FC+', 'AP', 'AP+'].includes(r.fcap)) row.fc++;
+    }
+
+    return order.map((b) => rowMap.get(b));
+  }
+
+  function computeDxStarStats(records) {
+    const counts = {};
+    DX_STAR_DEFS.forEach((d) => { counts[d.stars] = 0; });
+    const withDx = [];
+    let ratioSum = 0;
+    for (const r of records || []) {
+      if (r.dxscore && typeof r.dxscore.ratio === 'number' && r.dxscore.max > 0) {
+        const stars = getDxStars(r.dxscore.ratio);
+        counts[stars] = (counts[stars] || 0) + 1;
+        ratioSum += r.dxscore.ratio;
+        withDx.push({ ...r, dxStars: stars });
+      }
+    }
+    withDx.sort((a, b) => b.dxscore.ratio - a.dxscore.ratio || b.level - a.level);
+    return {
+      totalWithDx: withDx.length,
+      totalPlayed: (records || []).length,
+      avgRatio: withDx.length ? (ratioSum / withDx.length) * 100 : 0,
+      counts,
+      topList: withDx.slice(0, 15),
+    };
+  }
+
+  function computeTagStats(records, dxrMeta) {
+    if (!dxrMeta || !dxrMeta.sheetMeta || !dxrMeta.tags) return [];
+    const byTag = new Map();
+    for (const r of records || []) {
+      const k = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+      const tup = dxrMeta.sheetMeta[k];
+      const tagIds = tup && Array.isArray(tup[9]) ? tup[9] : null;
+      if (!tagIds || !tagIds.length) continue;
+      for (const tid of tagIds) {
+        const tInfo = dxrMeta.tags[tid];
+        if (!tInfo) continue;
+        let bucket = byTag.get(tid);
+        if (!bucket) {
+          const grp = dxrMeta.tagGroups?.[tInfo.groupId] || { name: '其他', color: '#7dd3fc' };
+          bucket = {
+            id: tid,
+            name: tInfo.name,
+            desc: tInfo.desc,
+            groupId: tInfo.groupId,
+            groupName: grp.name,
+            color: grp.color,
+            count: 0,
+            achvSum: 0,
+            rtSum: 0,
+            sssp: 0,
+            records: [],
+          };
+          byTag.set(tid, bucket);
+        }
+        bucket.count++;
+        bucket.achvSum += r.achievement;
+        bucket.rtSum += r.intRating || 0;
+        if (r.achievement >= 100.5) bucket.sssp++;
+        bucket.records.push(r);
+      }
+    }
+    const list = Array.from(byTag.values()).map((b) => {
+      const sorted = b.records.slice().sort((x, y) => y.achievement - x.achievement);
+      return {
+        ...b,
+        avgAchv: b.count ? b.achvSum / b.count : 0,
+        avgRating: b.count ? b.rtSum / b.count : 0,
+        best: sorted.slice(0, 3),
+        worst: sorted.slice(-3).reverse(),
+      };
+    });
+    list.sort((a, b) => a.groupId - b.groupId || a.avgAchv - b.avgAchv);
+    return list;
+  }
+
+  function getSheetMetaForRecord(rec) {
+    if (!state.dxrMeta || !state.dxrMeta.sheetMeta || !rec) return null;
+    const k = getSongKey(rec.songName, rec.genre, rec.chartType, rec.difficulty);
+    const tup = state.dxrMeta.sheetMeta[k];
+    if (!tup) return null;
+    const tagIds = Array.isArray(tup[9]) ? tup[9] : [];
+    const tags = tagIds
+      .map((id) => {
+        const t = state.dxrMeta.tags?.[id];
+        if (!t) return null;
+        const g = state.dxrMeta.tagGroups?.[t.groupId] || { name: '', color: '#7dd3fc' };
+        return { id, name: t.name, desc: t.desc, groupId: t.groupId, groupName: g.name, color: g.color };
+      })
+      .filter(Boolean)
+      .sort((a, b) => (a.groupId || 9) - (b.groupId || 9));
+    return {
+      total: tup[0] || 0,
+      tap: tup[1] || 0,
+      hold: tup[2] || 0,
+      slide: tup[3] || 0,
+      touch: tup[4] || 0,
+      brk: tup[5] || 0,
+      designer: tup[6] || '',
+      bpm: tup[7] || 0,
+      releaseDate: tup[8] || '',
+      tags,
+    };
+  }
+
+  function getAliasesForSong(songName) {
+    if (!state.dxrMeta || !state.dxrMeta.aliasesBySong || !songName) return [];
+    const list = state.dxrMeta.aliasesBySong[normalizeSongName(songName)];
+    return Array.isArray(list) ? list : [];
+  }
+
+  // =========================================================================
   // 匯出與複製工具
   // =========================================================================
 
@@ -2158,6 +2678,92 @@
     .drawer summary { cursor: pointer; font-weight: 700; font-size: 12px; color: #cbd5e1; }
     .drawer textarea { width: 100%; min-height: 82px; margin-top: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     .export-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+    .tag-row { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 2px; }
+    .tag-pill {
+      display: inline-block;
+      padding: 0 5px;
+      border-radius: 999px;
+      font-size: 9.5px;
+      font-weight: 700;
+      line-height: 1.5;
+      color: var(--tag-color, #7dd3fc);
+      background: rgba(15, 23, 42, 0.7);
+      border: 1px solid color-mix(in srgb, var(--tag-color, #7dd3fc) 45%, transparent);
+    }
+    .song-card { cursor: pointer; }
+    .tbl-song-btn {
+      background: none;
+      border: none;
+      padding: 0;
+      font: inherit;
+      color: #f1f5f9;
+      cursor: pointer;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      text-align: left;
+    }
+    .tbl-song-btn:hover { color: #7dd3fc; text-decoration: underline; }
+    .detail-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483150;
+      background: rgba(2, 6, 23, 0.78);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+    }
+    .detail-backdrop.open { display: flex; }
+    .detail-card {
+      width: min(560px, 100%);
+      max-height: 88vh;
+      overflow-y: auto;
+      background: #0f172a;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      border-radius: 16px;
+      padding: 16px 18px 20px;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.75);
+    }
+    .detail-head { display: flex; gap: 12px; align-items: flex-start; }
+    .detail-cover { flex: 0 0 84px; width: 84px; height: 84px; border-radius: 10px; overflow: hidden; border: 1px solid rgba(148,163,184,0.28); background: #1e293b; display: flex; align-items: center; justify-content: center; }
+    .detail-cover .cover-ph { font-size: 28px; }
+    .detail-title { font-size: 16px; font-weight: 800; color: #f8fafc; line-height: 1.3; }
+    .detail-meta-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; margin: 12px 0; }
+    .detail-box { background: #1e293b; border: 1px solid rgba(148,163,184,0.16); border-radius: 9px; padding: 8px 10px; }
+    .detail-box-label { font-size: 10.5px; color: #94a3b8; }
+    .detail-box-val { font-size: 13px; font-weight: 800; color: #f1f5f9; font-variant-numeric: tabular-nums; word-break: break-word; }
+    .note-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 5px; margin-top: 6px; }
+    .note-cell { background: #1e293b; border-radius: 8px; padding: 6px 4px; text-align: center; border: 1px solid rgba(148,163,184,0.14); }
+    .note-cell-k { font-size: 9.5px; color: #94a3b8; font-weight: 700; }
+    .note-cell-v { font-size: 13px; font-weight: 800; color: #f8fafc; font-variant-numeric: tabular-nums; }
+    .tag-detail-item { background: #1e293b; border-radius: 9px; padding: 7px 10px; border-left: 3px solid var(--tag-color, #7dd3fc); margin-top: 6px; font-size: 12px; }
+    .tag-del { color: #64748b; text-decoration: line-through; }
+    .alias-chip { display: inline-block; padding: 2px 7px; border-radius: 999px; background: #1e293b; border: 1px solid #334155; color: #cbd5e1; font-size: 11px; margin: 2px 3px 2px 0; }
+    .subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+    .subtab { padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid #334155; background: #1e293b; color: #94a3b8; cursor: pointer; }
+    .subtab.active { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border-color: #38bdf8; }
+    .bar-row { margin-bottom: 9px; }
+    .bar-top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
+    .bar-track { height: 9px; border-radius: 999px; background: #0f172a; border: 1px solid rgba(148,163,184,0.14); overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #38bdf8, #a855f7); }
+    .plate-card { background: #1e293b; border: 1px solid rgba(148,163,184,0.18); border-radius: 12px; padding: 12px 14px; margin-bottom: 12px; }
+    .matrix-full { color: #4ade80; font-weight: 800; }
+    .missing-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; margin-top: 8px; }
+    .missing-item { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 6px 8px; background: #0f172a; border: 1px solid rgba(148,163,184,0.15); border-radius: 7px; font-size: 11.5px; cursor: pointer; }
+    .missing-item:hover { border-color: #38bdf8; }
+    .arcades-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 10px; }
+    .arcade-card { background: #1e293b; border: 1px solid rgba(148,163,184,0.18); border-radius: 12px; padding: 11px 13px; display: flex; flex-direction: column; gap: 6px; }
+    .arcade-name { font-size: 13.5px; font-weight: 800; color: #f8fafc; line-height: 1.3; }
+    .arcade-addr { font-size: 11.5px; color: #94a3b8; line-height: 1.35; }
+    .arcade-badges { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    .arcade-links { display: flex; gap: 6px; margin-top: auto; padding-top: 4px; flex-wrap: wrap; }
+    .arcade-link { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 7px; background: #0f172a; border: 1px solid #334155; color: #7dd3fc; text-decoration: none; font-size: 11px; font-weight: 700; }
+    .arcade-link:hover { border-color: #38bdf8; background: rgba(56, 189, 248, 0.12); }
+    .badge-cnt { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .badge-dist { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
+    .badge-reg { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.35); }
     .toast {
       position: fixed;
       top: 16px;
@@ -2177,7 +2783,9 @@
     @media (max-width: 640px) {
       .backdrop { padding: 0; align-items: flex-end; }
       .modal { border-radius: 16px 16px 0 0; max-height: 94vh; width: 100%; }
-      .cards-grid { grid-template-columns: 1fr; }
+      .cards-grid, .arcades-grid { grid-template-columns: 1fr; }
+      .note-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .detail-meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .stat-val { font-size: 20px; }
     }
   `;
@@ -2200,7 +2808,7 @@
     progressPct: 0,
     error: '',
     notice: '',
-    tab: 'b50', // b50 | new | old | all | suggest
+    tab: 'b50', // b50 | new | old | all | suggest | stats | friends | arcades
     viewMode: savedPrefs.viewMode || 'cards',
     showPageConstants: savedPrefs.showPageConstants !== false,
     dbSource: savedPrefs.dbSource || 'auto', // auto | magic | dxrating | otoge
@@ -2233,9 +2841,37 @@
     friendRatingData: null,
     friendTimestamp: null,
     friendCache: {},
+    // v1.3.0 進階資料（懶載入，避免影響 maimai-NET 頁面載入速度）
+    dxrMeta: null,
+    dxrMetaLoading: false,
+    dxrMetaError: '',
+    detailRecord: null,
+    statsSubTab: 'plates', // plates | matrix | dxstars | tags
+    plateVer: '26',
+    plateMissingCriterion: 'sss',
+    showLowLevels: false,
+    arcadesList: null,
+    arcadesFetchedAt: null,
+    arcadesLoading: false,
+    arcadesError: '',
+    arcadeCountry: savedPrefs.arcadeCountry || 'HK',
+    arcadeSearch: '',
+    userCoords: null,
+    gpsLoading: false,
   };
 
-  // 啟動時先讀本地快取（唔會自動敲 maimai-NET 伺服器）
+  // 只從本地讀快取（唔會發網絡請求）
+  const cachedDxrMeta = loadCachedWithTTL('src_dxr_meta_v1');
+  if (cachedDxrMeta && cachedDxrMeta.data && cachedDxrMeta.data.sheetMeta) {
+    state.dxrMeta = cachedDxrMeta.data;
+  }
+  const cachedArcades = loadCachedWithTTL('arcades_v1');
+  if (cachedArcades && cachedArcades.data && Array.isArray(cachedArcades.data.venues)) {
+    state.arcadesList = cachedArcades.data.venues;
+    state.arcadesFetchedAt = cachedArcades.data.fetchedAt || null;
+  }
+
+  // 啟動時先讀本地成績快取（唔會自動敲 maimai-NET 伺服器）
   const cachedScores = lsGet('scores');
   if (cachedScores && Array.isArray(cachedScores.records) && cachedScores.records.length) {
     state.rawRecords = cachedScores.records;
@@ -2244,7 +2880,11 @@
     state.region = cachedScores.region || state.region;
     state.gameVer = cachedScores.gameVer || state.gameVer;
     state.ratingData = cachedScores.summary || null;
+    state.plateVer = String(Math.min(state.gameVer, LATEST_DB_VERSION));
   }
+
+  // 記錄目前顯示中嘅譜面，供點擊卡片開啟詳情彈窗
+  const displayedRecordsMap = new Map();
 
   // 建立 Shadow DOM Host
   const host = document.createElement('div');
@@ -2263,6 +2903,9 @@
         <div class="body" id="body"></div>
       </div>
     </div>
+    <div class="detail-backdrop" id="detail-backdrop" role="dialog" aria-modal="true" aria-label="譜面詳情">
+      <div class="detail-card" id="detail-card"></div>
+    </div>
     <div class="toast" id="toast"></div>`;
   document.body.appendChild(host);
 
@@ -2272,30 +2915,30 @@
   const $header = shadow.getElementById('header');
   const $dbBar = shadow.getElementById('db-bar');
   const $body = shadow.getElementById('body');
+  const $detailBackdrop = shadow.getElementById('detail-backdrop');
+  const $detailCard = shadow.getElementById('detail-card');
   const $toast = shadow.getElementById('toast');
 
   // 安全嘅圖片錯誤後備（唔用 inline onerror，避免 CSP/XSS 問題）
-  $body.addEventListener(
-    'error',
-    (e) => {
-      const img = e.target;
-      if (!img || img.tagName !== 'IMG' || !img.classList.contains('cover-img')) return;
-      if (img.dataset.fb1) {
-        img.src = img.dataset.fb1;
-        delete img.dataset.fb1;
-      } else if (img.dataset.fb2) {
-        img.src = img.dataset.fb2;
-        delete img.dataset.fb2;
-      } else {
-        img.style.display = 'none';
-        const ph = img.nextElementSibling;
-        if (ph && ph.classList.contains('cover-ph')) {
-          ph.style.display = 'block';
-        }
+  const handleCoverError = (e) => {
+    const img = e.target;
+    if (!img || img.tagName !== 'IMG' || !img.classList.contains('cover-img')) return;
+    if (img.dataset.fb1) {
+      img.src = img.dataset.fb1;
+      delete img.dataset.fb1;
+    } else if (img.dataset.fb2) {
+      img.src = img.dataset.fb2;
+      delete img.dataset.fb2;
+    } else {
+      img.style.display = 'none';
+      const ph = img.nextElementSibling;
+      if (ph && ph.classList.contains('cover-ph')) {
+        ph.style.display = 'block';
       }
-    },
-    true
-  );
+    }
+  };
+  $body.addEventListener('error', handleCoverError, true);
+  $detailCard.addEventListener('error', handleCoverError, true);
 
   let toastTimer = null;
   function showToast(msg) {
@@ -2406,6 +3049,235 @@
       state.friendsLoading = false;
       renderResults();
     }
+  }
+
+  async function ensureDxrMeta(forceRefresh = false) {
+    if (state.dxrMetaLoading) return;
+    if (!forceRefresh && state.dxrMeta && state.dxrMeta.sheetMeta) return;
+    const cached = loadCachedWithTTL('src_dxr_meta_v1');
+    if (!forceRefresh && cached && cached.fresh && cached.data?.sheetMeta) {
+      state.dxrMeta = cached.data;
+      return;
+    }
+    state.dxrMetaLoading = true;
+    state.dxrMetaError = '';
+    if (state.detailRecord) renderDetailModal();
+    if (state.tab === 'stats' && state.statsSubTab === 'tags') renderResults();
+    try {
+      let raw;
+      try {
+        raw = await fetchJsonSafe(DXRATING_API_URL);
+      } catch (e) {
+        console.warn('[B50 Private] dxrMeta API failed, trying GitHub raw:', e);
+        raw = await fetchJsonSafe(DXRATING_GITHUB_URL);
+      }
+      const meta = extractDxrMeta(raw);
+      state.dxrMeta = meta;
+      saveCachedWithSizeGuard('src_dxr_meta_v1', meta);
+      showToast('已載入 DXRating 標籤、別名與譜面詳情');
+    } catch (e) {
+      if (cached && cached.data?.sheetMeta) {
+        state.dxrMeta = cached.data;
+        state.dxrMetaError = `連線失敗，暫用過期快取（${e.message || e}）`;
+      } else {
+        state.dxrMetaError = `無法載入 DXRating 進階數據：${e.message || e}`;
+      }
+    } finally {
+      state.dxrMetaLoading = false;
+      if (state.detailRecord) renderDetailModal();
+      renderResults();
+    }
+  }
+
+  async function ensureArcades(forceRefresh = false) {
+    if (state.arcadesLoading) return;
+    if (!forceRefresh && Array.isArray(state.arcadesList) && state.arcadesList.length) return;
+    const cached = loadCachedWithTTL('arcades_v1');
+    if (!forceRefresh && cached && cached.fresh && Array.isArray(cached.data?.venues)) {
+      state.arcadesList = cached.data.venues;
+      state.arcadesFetchedAt = cached.data.fetchedAt || null;
+      return;
+    }
+    state.arcadesLoading = true;
+    state.arcadesError = '';
+    renderResults();
+    try {
+      const raw = await fetchJsonSafe(DXRATING_ARCADES_URL);
+      const parsed = extractArcades(raw);
+      if (!parsed.venues.length) throw new Error('機舖資料為空');
+      state.arcadesList = parsed.venues;
+      state.arcadesFetchedAt = parsed.fetchedAt;
+      saveCachedWithSizeGuard('arcades_v1', parsed);
+      if (forceRefresh) showToast(`已更新 ${parsed.venues.length} 間 maimai 機舖`);
+    } catch (e) {
+      if (cached && Array.isArray(cached.data?.venues)) {
+        state.arcadesList = cached.data.venues;
+        state.arcadesFetchedAt = cached.data.fetchedAt || null;
+        state.arcadesError = `連線失敗，暫用過期快取（${e.message || e}）`;
+      } else {
+        state.arcadesError = `無法載入機舖資料：${e.message || e}`;
+      }
+    } finally {
+      state.arcadesLoading = false;
+      renderResults();
+    }
+  }
+
+  function requestUserLocation() {
+    if (!navigator.geolocation) {
+      state.arcadesError = '呢個瀏覽器唔支援 GPS 定位。';
+      renderResults();
+      return;
+    }
+    state.gpsLoading = true;
+    state.arcadesError = '';
+    renderResults();
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        state.userCoords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        state.gpsLoading = false;
+        showToast('已取得定位，按距離由近至遠排序');
+        renderResults();
+      },
+      (err) => {
+        state.gpsLoading = false;
+        state.arcadesError =
+          err && err.code === 1
+            ? '定位權限被拒絕，請喺 Safari 設定容許此網站存取位置。'
+            : `未能取得定位：${err?.message || '未知錯誤'}`;
+        renderResults();
+      },
+      { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+    );
+  }
+
+  function openDetailModal(rec) {
+    if (!rec) return;
+    state.detailRecord = rec;
+    $detailBackdrop.classList.add('open');
+    renderDetailModal();
+  }
+
+  function closeDetailModal() {
+    state.detailRecord = null;
+    $detailBackdrop.classList.remove('open');
+  }
+
+  function renderDetailModal() {
+    const r = state.detailRecord;
+    if (!r) return;
+    const color = DIFF_COLORS[r.difficulty] || '#a855f7';
+    const meta = getSheetMetaForRecord(r);
+    const aliases = getAliasesForSong(r.songName);
+    const href = getArcadeSongLink(r.songName, r.chartType, r.difficulty);
+    const coverRec = r.coverUrls ? r : { coverUrls: getCoverUrls(r, state.baseDb?.getSongProperties(r.songName, r.genre, r.chartType)) };
+    const cu = coverRec.coverUrls || {};
+    const coverHtml = cu.primary
+      ? `<div class="detail-cover"><img class="cover-img" src="${esc(cu.primary)}"${cu.fallback ? ` data-fb1="${esc(cu.fallback)}"` : ''}${cu.fallback2 ? ` data-fb2="${esc(cu.fallback2)}"` : ''} alt="" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none;color:${color}">♪</span></div>`
+      : `<div class="detail-cover"><span class="cover-ph" style="color:${color}">♪</span></div>`;
+
+    const hasScore = typeof r.achievement === 'number' && r.achievement > 0;
+    const dxInfo = r.dxscore && r.dxscore.max > 0 ? r.dxscore : null;
+    const dxStars = dxInfo ? getDxStars(dxInfo.ratio) : 0;
+
+    let noteSectionHtml = '';
+    if (meta && meta.total > 0) {
+      const baseUnits = meta.tap + meta.touch + meta.hold * 2 + meta.slide * 3 + meta.brk * 5;
+      const tapGreatLoss = baseUnits > 0 ? (20 / baseUnits).toFixed(4) : null;
+      const brkBonusEach = meta.brk > 0 ? (1 / meta.brk).toFixed(4) : null;
+      noteSectionHtml = `<div style="margin-top:12px">
+        <div style="font-size:12px;font-weight:800;color:#cbd5e1">物量分布（Note Counts）</div>
+        <div class="note-grid">
+          <div class="note-cell"><div class="note-cell-k">TAP</div><div class="note-cell-v">${meta.tap}</div></div>
+          <div class="note-cell"><div class="note-cell-k">HOLD</div><div class="note-cell-v">${meta.hold}</div></div>
+          <div class="note-cell"><div class="note-cell-k">SLIDE</div><div class="note-cell-v">${meta.slide}</div></div>
+          <div class="note-cell"><div class="note-cell-k">TOUCH</div><div class="note-cell-v">${meta.touch}</div></div>
+          <div class="note-cell"><div class="note-cell-k" style="color:#fbbf24">BREAK</div><div class="note-cell-v" style="color:#fde68a">${meta.brk}</div></div>
+          <div class="note-cell"><div class="note-cell-k" style="color:#7dd3fc">TOTAL</div><div class="note-cell-v" style="color:#7dd3fc">${meta.total}</div></div>
+        </div>
+        ${tapGreatLoss && brkBonusEach ? `<div style="font-size:11px;color:#94a3b8;margin-top:6px">參考換算：1 Tap Great ≈ -${tapGreatLoss}% · 每顆 Break 額外絕讚池 ≈ ${brkBonusEach}%</div>` : ''}
+      </div>`;
+    }
+
+    let tagsHtml = '';
+    if (meta && meta.tags.length) {
+      tagsHtml = `<div style="margin-top:12px">
+        <div style="font-size:12px;font-weight:800;color:#cbd5e1">譜面配置標籤</div>
+        ${meta.tags
+          .map(
+            (t) => `<div class="tag-detail-item" style="--tag-color:${esc(t.color)}">
+              <div style="font-weight:800;color:${esc(t.color)}">${esc(t.name)} <span style="font-size:10px;color:#94a3b8;font-weight:600">(${esc(t.groupName)})</span></div>
+              ${t.desc ? `<div style="color:#cbd5e1;font-size:11.5px;margin-top:2px;line-height:1.45">${formatTagDescHtml(t.desc)}</div>` : ''}
+            </div>`
+          )
+          .join('')}
+      </div>`;
+    }
+
+    const aliasesHtml = aliases.length
+      ? `<div style="margin-top:12px">
+          <div style="font-size:12px;font-weight:800;color:#cbd5e1;margin-bottom:4px">社群別名（搜尋欄可以直接打）</div>
+          <div>${aliases.slice(0, 24).map((a) => `<span class="alias-chip">${esc(a)}</span>`).join('')}${aliases.length > 24 ? `<span class="meta"> +${aliases.length - 24}</span>` : ''}</div>
+        </div>`
+      : '';
+
+    const loadPromptHtml = !state.dxrMeta
+      ? `<div class="alert alert-warn" style="margin-top:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+          <span>${state.dxrMetaLoading ? '正在下載 DXRating 標籤與物量資料...' : state.dxrMetaError ? esc(state.dxrMetaError) : '尚未載入 DXRating 配置標籤、別名與物量。'}</span>
+          <button type="button" class="btn btn-primary" id="btn-detail-load-meta" ${state.dxrMetaLoading ? 'disabled' : ''}>${state.dxrMetaLoading ? '載入中...' : '載入進階數據'}</button>
+        </div>`
+      : !meta
+        ? `<div class="meta" style="margin-top:12px">DXRating 暫未收錄呢張譜面嘅物量或標籤資料。</div>`
+        : '';
+
+    $detailCard.innerHTML = `
+      <div class="detail-head">
+        ${coverHtml}
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start">
+            <div class="detail-title">${esc(r.songName)}</div>
+            <button type="button" class="btn btn-close" id="btn-detail-close" title="關閉 (Esc)">×</button>
+          </div>
+          <div class="badges" style="justify-content:flex-start;margin-top:6px">
+            <span class="badge ${r.chartType === ChartType.DX ? 'badge-dx' : 'badge-std'}">${esc(getChartTypeName(r.chartType))}</span>
+            <span class="badge badge-diff" style="--diff-color:${color}">${esc(DIFF_SHORT[r.difficulty])}</span>
+            ${r.fcap ? `<span class="badge ${r.fcap.includes('AP') ? 'badge-ap' : 'badge-fc'}">${esc(r.fcap)}</span>` : ''}
+            ${r.sync ? `<span class="badge badge-reg">${esc(r.sync)}</span>` : ''}
+            <span class="badge" style="background:#1e293b;color:#cbd5e1;border:1px solid #334155">${r.version >= 0 || r.debut >= 0 ? esc(getVersionName(r.version >= 0 ? r.version : r.debut)) : '版本未知'}</span>
+          </div>
+          <div class="meta" style="margin-top:5px">定數 <b style="color:#f8fafc">${Number(r.level || 0).toFixed(1)}${r.isEstimated ? '~ (估算)' : ''}</b>${r.intRating !== undefined ? ` · R 值 <b style="color:#7dd3fc">${r.intRating}${r.apBonus ? ' (+1AP)' : ''}</b>` : ''}</div>
+        </div>
+      </div>
+
+      ${hasScore ? `<div class="detail-meta-grid">
+        <div class="detail-box"><div class="detail-box-label">達成率</div><div class="detail-box-val">${r.achievement.toFixed(4)}% <span style="font-size:11px;color:#94a3b8">${esc(r.rankTitle || getRankByAchv(r.achievement).title)}</span></div></div>
+        <div class="detail-box"><div class="detail-box-label">DX Score</div><div class="detail-box-val">${dxInfo ? `${dxInfo.player}/${dxInfo.max}` : '未記錄'}</div></div>
+        <div class="detail-box"><div class="detail-box-label">DX 星星</div><div class="detail-box-val">${dxInfo ? `✦${dxStars} (${(dxInfo.ratio * 100).toFixed(1)}%)` : '-'}</div></div>
+      </div>` : `<div class="alert alert-warn" style="margin-top:10px">尚未遊玩呢張譜面。</div>`}
+
+      ${meta ? `<div class="detail-meta-grid">
+        <div class="detail-box"><div class="detail-box-label">BPM</div><div class="detail-box-val">${meta.bpm || '-'}</div></div>
+        <div class="detail-box"><div class="detail-box-label">發售 / 上架日</div><div class="detail-box-val">${esc(meta.releaseDate || '-')}</div></div>
+        <div class="detail-box"><div class="detail-box-label">譜師</div><div class="detail-box-val">${esc(meta.designer || '-')}</div></div>
+      </div>` : ''}
+
+      ${noteSectionHtml}
+      ${tagsHtml}
+      ${aliasesHtml}
+      ${loadPromptHtml}
+
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:16px;flex-wrap:wrap">
+        <a class="btn btn-primary" href="${esc(href)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">去 arcade-songs 查看 ↗</a>
+        <button type="button" class="btn" id="btn-detail-close-2">關閉</button>
+      </div>
+    `;
+
+    const c1 = shadow.getElementById('btn-detail-close');
+    const c2 = shadow.getElementById('btn-detail-close-2');
+    if (c1) c1.onclick = closeDetailModal;
+    if (c2) c2.onclick = closeDetailModal;
+    const lm = shadow.getElementById('btn-detail-load-meta');
+    if (lm) lm.onclick = () => ensureDxrMeta(false);
   }
 
   async function runFriendFetch(friend, force = false) {
@@ -2613,7 +3485,17 @@
     const df = state.diffFilter;
     const out = list.filter((r) => {
       if (df !== 'all' && String(r.difficulty) !== df) return false;
-      if (q && !r.songName.toLowerCase().includes(q)) return false;
+      if (q) {
+        const hitName = r.songName.toLowerCase().includes(q);
+        let hitAlias = false;
+        if (!hitName && state.dxrMeta && state.dxrMeta.aliasesBySong) {
+          const aliases = state.dxrMeta.aliasesBySong[normalizeSongName(r.songName)];
+          if (Array.isArray(aliases)) {
+            hitAlias = aliases.some((a) => String(a).toLowerCase().includes(q));
+          }
+        }
+        if (!hitName && !hitAlias) return false;
+      }
       return true;
     });
     if (forceRatingSort || state.sortBy === 'rating') {
@@ -2651,11 +3533,20 @@
       : r.isOverride
         ? '<span class="badge badge-ov" title="已套用手動定數覆蓋">覆蓋</span>'
         : '';
-    const unknownApTip = r.fcapUnknown
-      ? ' title="此曲僅從對象曲清單補漏擷取，未能讀取 AP/FC 狀態"'
-      : '';
-    const href = getArcadeSongLink(r.songName, r.chartType, r.difficulty);
-    return `<a class="song-card ${showOutDim && !r.isTarget ? 'out' : ''}" style="--diff-color:${color}" href="${esc(href)}" target="_blank" rel="noopener noreferrer"${unknownApTip}>
+    const recKey = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+    displayedRecordsMap.set(recKey, r);
+    const meta = getSheetMetaForRecord(r);
+    const tagPillsHtml =
+      meta && meta.tags.length
+        ? `<div class="tag-row">${meta.tags
+            .slice(0, 2)
+            .map((t) => `<span class="tag-pill" style="--tag-color:${esc(t.color)}">${esc(t.name)}</span>`)
+            .join('')}</div>`
+        : '';
+    const tipText = r.fcapUnknown
+      ? '點擊睇譜面詳情（此曲僅從對象曲清單補漏擷取，未能讀取 AP/FC 狀態）'
+      : '點擊睇譜面詳情（物量 / 標籤 / 別名 / BPM）';
+    return `<div class="song-card ${showOutDim && !r.isTarget ? 'out' : ''}" role="button" tabindex="0" data-detail-key="${esc(recKey)}" style="--diff-color:${color}" title="${esc(tipText)}">
       ${renderCoverHtml(r, false)}
       <div class="card-main">
         <div class="card-top">
@@ -2667,6 +3558,7 @@
           </div>
         </div>
         <div class="card-name" title="${esc(r.songName)}">${esc(r.songName)}</div>
+        ${tagPillsHtml}
         <div class="card-bottom">
           <div>
             <span class="card-achv">${r.achievement.toFixed(4)}%</span>
@@ -2678,7 +3570,7 @@
           </div>
         </div>
       </div>
-    </a>`;
+    </div>`;
   }
 
   function renderTable(list, isSuggest = false) {
@@ -2687,7 +3579,8 @@
     }
     const rows = list
       .map((r, i) => {
-        const href = getArcadeSongLink(r.songName, r.chartType, r.difficulty);
+        const recKey = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+        displayedRecordsMap.set(recKey, r);
         const color = DIFF_COLORS[r.difficulty] || '#a855f7';
         const fcapBadge = r.fcap
           ? `<span class="badge ${r.fcap.includes('AP') ? 'badge-ap' : 'badge-fc'}">${esc(r.fcap)}</span>`
@@ -2701,7 +3594,7 @@
           : `<td class="num">${r.version >= 0 ? esc(getVersionName(r.version)) : '?'}</td>`;
         return `<tr>
           <td class="num">${r.rankNo || i + 1}</td>
-          <td class="name-col" title="${esc(r.songName)}"><div class="tbl-song-cell">${renderCoverHtml(r, true)}<a class="tbl-song-link" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(r.songName)}</a></div></td>
+          <td class="name-col" title="${esc(r.songName)}"><div class="tbl-song-cell">${renderCoverHtml(r, true)}<button type="button" class="tbl-song-btn" data-detail-key="${esc(recKey)}">${esc(r.songName)}</button></div></td>
           <td><span class="badge ${r.chartType === ChartType.DX ? 'badge-dx' : 'badge-std'}">${esc(getChartTypeName(r.chartType))}</span></td>
           <td style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</td>
           <td class="num">${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</td>
@@ -2885,7 +3778,7 @@
     }
 
     const hasValidData = Boolean(d && d.newRecords);
-    if (!hasValidData && state.tab !== 'friends') {
+    if (!hasValidData && state.tab !== 'friends' && state.tab !== 'arcades') {
       if (isFriendMode && state.loading) {
         $body.innerHTML = parts.join('');
         bindFriendBanner();
@@ -2899,13 +3792,16 @@
       } else {
         parts.push(`<div class="empty">
           <h3>一鍵喺本頁睇齊你同好友嘅 B50</h3>
-          <p>唔再需要開新分頁、唔再依賴 <code>window.opener</code>。按下「立即擷取」後會即時喺本地計出 B15 / B35（連歌曲封面），亦可以直接睇「最愛好友」嘅 B50。</p>
+          <p>唔再需要開新分頁、唔再依賴 <code>window.opener</code>。按下「立即擷取」後會即時喺本地計出 B15 / B35（連歌曲封面、定數、名牌板統計），亦可以直接睇好友 B50 或附近機舖。</p>
           <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
             <button type="button" class="btn btn-primary" id="btn-fetch-hero" ${state.loading ? 'disabled' : ''}>
               ${state.loading ? '擷取中...' : '🚀 開始擷取自己 B50'}
             </button>
             <button type="button" class="btn" id="btn-go-friends" ${state.loading ? 'disabled' : ''}>
               👥 睇好友 B50
+            </button>
+            <button type="button" class="btn" id="btn-go-arcades">
+              📍 附近機舖
             </button>
           </div>
         </div>`);
@@ -2922,10 +3818,18 @@
           loadFavoriteFriendsList(false);
         };
       }
+      const goArcBtn = shadow.getElementById('btn-go-arcades');
+      if (goArcBtn) {
+        goArcBtn.onclick = () => {
+          state.tab = 'arcades';
+          renderBody();
+          ensureArcades(false);
+        };
+      }
       return;
     }
 
-    if (hasValidData) {
+    if (hasValidData && state.tab !== 'arcades') {
       if (state.isFallbackVer) {
         parts.push(`<div class="alert alert-warn">ℹ️ 偵測到遊戲版本為 v${state.gameVer}，目前呢個來源（${esc(SOURCE_LABELS[state.activeSource] || state.activeSource)}）最高收錄到 ${esc(getVersionName(state.dbVer))} (v${state.dbVer})。可以試下轉去「DXRating v1 API」或「otoge-db」，或者喺下方「手動覆蓋定數」。</div>`);
       }
@@ -2966,18 +3870,21 @@
     }
 
     // Tab + Filter Toolbar
-    const showFilters = hasValidData && state.tab !== 'friends';
+    const showFilters =
+      hasValidData && state.tab !== 'friends' && state.tab !== 'arcades' && state.tab !== 'stats';
     parts.push(`<div class="toolbar">
       <div class="tabs">
         ${hasValidData ? `<button type="button" class="tab ${state.tab === 'b50' ? 'active' : ''}" data-tab="b50">B50 總覽</button>
         <button type="button" class="tab ${state.tab === 'new' ? 'active' : ''}" data-tab="new">新曲 (${d.newRecords.length})</button>
         <button type="button" class="tab ${state.tab === 'old' ? 'active' : ''}" data-tab="old">舊曲 (${d.oldRecords.length})</button>
         <button type="button" class="tab ${state.tab === 'all' ? 'active' : ''}" data-tab="all">全部 (${d.newRecords.length + d.oldRecords.length})</button>
-        <button type="button" class="tab ${state.tab === 'suggest' ? 'active' : ''}" data-tab="suggest">推分建議</button>` : ''}
+        <button type="button" class="tab ${state.tab === 'suggest' ? 'active' : ''}" data-tab="suggest">推分建議</button>
+        <button type="button" class="tab ${state.tab === 'stats' ? 'active' : ''}" data-tab="stats">📊 統計</button>` : ''}
         <button type="button" class="tab ${state.tab === 'friends' ? 'active' : ''}" data-tab="friends">👥 好友 B50</button>
+        <button type="button" class="tab ${state.tab === 'arcades' ? 'active' : ''}" data-tab="arcades">📍 機舖</button>
       </div>
       ${showFilters ? `<div class="filters">
-        <input type="text" id="inp-search" placeholder="搜尋歌名..." value="${esc(state.search)}" style="width:140px" />
+        <input type="text" id="inp-search" placeholder="搜尋歌名/別名..." value="${esc(state.search)}" style="width:146px" />
         <select id="sel-diff">
           <option value="all" ${state.diffFilter === 'all' ? 'selected' : ''}>全部難度</option>
           ${[0, 1, 2, 3, 4].map((df) => `<option value="${df}" ${state.diffFilter === String(df) ? 'selected' : ''}>${DIFF_TEXT[df]}</option>`).join('')}
@@ -2988,13 +3895,14 @@
           <option value="achv" ${state.sortBy === 'achv' ? 'selected' : ''}>按達成率排序</option>
         </select>` : ''}
         ${state.tab !== 'suggest' ? `<button type="button" class="btn" id="btn-view">${state.viewMode === 'cards' ? '☰ 表格' : '⊞ 卡片'}</button>` : ''}
+        ${!state.dxrMeta ? `<button type="button" class="btn" id="btn-load-dxr-meta" ${state.dxrMetaLoading ? 'disabled' : ''} title="懶載入 DXRating 譜面配置標籤、別名同物量資料">${state.dxrMetaLoading ? '載入標籤中...' : '🏷️ 載入標籤/別名'}</button>` : ''}
       </div>` : ''}
     </div>`);
 
     // 獨立結果容器（搜尋輸入時只重繪呢一塊，保留 IME 組字同 drawer 展開狀態）
     parts.push(`<div id="results-area"></div>`);
 
-    if (hasValidData && state.tab !== 'friends') {
+    if (hasValidData && state.tab !== 'friends' && state.tab !== 'arcades') {
       parts.push(`<div class="export-row">
         <button type="button" class="btn" id="btn-copy-txt">📋 複製文字版 B50</button>
         <button type="button" class="btn" id="btn-exp-json">⬇ 匯出全部 JSON</button>
@@ -3023,9 +3931,20 @@
         renderBody();
         if (state.tab === 'friends') {
           loadFavoriteFriendsList(false);
+        } else if (state.tab === 'arcades') {
+          ensureArcades(false);
         }
       };
     });
+
+    const $loadMetaBtn = shadow.getElementById('btn-load-dxr-meta');
+    if ($loadMetaBtn) {
+      $loadMetaBtn.onclick = () => {
+        $loadMetaBtn.disabled = true;
+        $loadMetaBtn.textContent = '載入標籤中...';
+        ensureDxrMeta(false).finally(() => renderBody());
+      };
+    }
 
     const $search = shadow.getElementById('inp-search');
     if ($search) {
@@ -3087,6 +4006,8 @@
           level: r.level,
           isEstimated: r.isEstimated,
           fcap: r.fcap,
+          sync: r.sync,
+          dxscore: r.dxscore,
           rating: r.intRating,
         }));
         const prefix = isFriendMode ? `maimai-friend-${state.selectedFriend.name}` : 'maimai-scores';
@@ -3137,8 +4058,15 @@
         state.friendTimestamp = null;
         state.friendCache = {};
         state.friendsList = null;
+        state.dxrMeta = null;
+        state.dxrMetaError = '';
+        state.arcadesList = null;
+        state.arcadesFetchedAt = null;
+        state.arcadesError = '';
+        state.userCoords = null;
         state.notice = '';
         state.error = '';
+        closeDetailModal();
         restorePageLevels();
         updateFab();
         render();
@@ -3178,9 +4106,418 @@
     }
   }
 
+  function renderStatsTab($res, d) {
+    const allRecords = d.newRecords.concat(d.oldRecords);
+    const subtabsHtml = `<div class="subtabs">
+      <button type="button" class="subtab ${state.statsSubTab === 'plates' ? 'active' : ''}" data-subtab="plates">🏅 名牌板</button>
+      <button type="button" class="subtab ${state.statsSubTab === 'matrix' ? 'active' : ''}" data-subtab="matrix">📊 等級矩陣</button>
+      <button type="button" class="subtab ${state.statsSubTab === 'dxstars' ? 'active' : ''}" data-subtab="dxstars">✦ DX 星星</button>
+      <button type="button" class="subtab ${state.statsSubTab === 'tags' ? 'active' : ''}" data-subtab="tags">🏷️ 配置強弱</button>
+    </div>`;
+
+    let contentHtml = '';
+    if (state.statsSubTab === 'plates') {
+      const opts = getPlateOptions(state.gameVer);
+      if (!opts.some((o) => o.key === state.plateVer)) {
+        state.plateVer = opts[1] ? opts[1].key : 'mai';
+      }
+      const plate = matchPlateRecords(state.baseDb, allRecords, state.region, state.gameVer, state.plateVer);
+      const shortTitle = getPlateShortTitle(state.plateVer);
+      const activeCrit = plate.criteria.find((c) => c.id === state.plateMissingCriterion) || plate.criteria[2];
+      const missingByDiff = new Map();
+      plate.diffs.forEach((df) => missingByDiff.set(df, []));
+      plate.items.forEach((it) => {
+        if (!activeCrit.check(it)) {
+          missingByDiff.get(it.difficulty)?.push(it);
+        }
+      });
+
+      const barsHtml = plate.summary
+        .map(
+          (s) => `<div class="bar-row">
+            <div class="bar-top">
+              <span><b>${esc(shortTitle)}${s.id === 'clear' ? '' : esc(s.label.split(' ')[0])}</b> <span class="meta">${esc(s.label)}</span></span>
+              <span><b>${s.done}</b> / ${s.total} (${s.pct.toFixed(1)}%)</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, s.pct).toFixed(1)}%"></div></div>
+          </div>`
+        )
+        .join('');
+
+      const missingHtml = plate.diffs
+        .slice()
+        .reverse()
+        .map((df) => {
+          const list = (missingByDiff.get(df) || []).sort((a, b) => b.level - a.level || b.achv - a.achv);
+          if (!list.length) {
+            return `<div style="font-size:12px;color:#4ade80;margin-top:8px">✓ ${esc(DIFF_TEXT[df])}：全部達成！</div>`;
+          }
+          const shown = list.slice(0, 150);
+          return `<details class="drawer" style="margin-top:8px" ${df === Difficulty.MASTER ? 'open' : ''}>
+            <summary style="color:${DIFF_COLORS[df]}">${esc(DIFF_TEXT[df])} 未達成（${list.length} 張）</summary>
+            <div class="missing-list">${shown
+              .map((it) => {
+                const recKey = it.key;
+                displayedRecordsMap.set(
+                  recKey,
+                  it.rec || {
+                    songName: it.songName,
+                    genre: it.genre,
+                    chartType: it.chartType,
+                    difficulty: it.difficulty,
+                    level: it.level,
+                    isEstimated: it.isEstimated,
+                    version: it.debut,
+                    achievement: 0,
+                    fcap: null,
+                    sync: null,
+                    dxscore: null,
+                  }
+                );
+                const statusTxt = it.rec
+                  ? `${it.achv.toFixed(2)}%${it.fcap ? ` ${it.fcap}` : ''}${it.sync ? ` ${it.sync}` : ''}`
+                  : '未玩';
+                return `<div class="missing-item" role="button" tabindex="0" data-detail-key="${esc(recKey)}" title="${esc(it.songName)}">
+                  <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0">[${esc(getChartTypeName(it.chartType))}] ${esc(it.songName)}</span>
+                  <span style="flex-shrink:0;color:#94a3b8;font-variant-numeric:tabular-nums">${it.level.toFixed(1)} · ${esc(statusTxt)}</span>
+                </div>`;
+              })
+              .join('')}</div>
+            ${list.length > 150 ? `<div class="meta" style="margin-top:6px">只顯示前 150 張（共 ${list.length} 張）</div>` : ''}
+          </details>`;
+        })
+        .join('');
+
+      contentHtml = `<div class="plate-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <label class="meta" for="sel-plate-ver">版本牌：</label>
+            <select id="sel-plate-ver">${opts.map((o) => `<option value="${esc(o.key)}" ${o.key === state.plateVer ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select>
+          </div>
+          <span class="meta">對象譜面共 ${plate.total} 張（${state.plateVer === 'mai' ? '含 Re:MASTER' : 'BAS～MAS'}）</span>
+        </div>
+        ${plate.total ? barsHtml : '<div class="alert alert-warn">目前定數來源未收錄呢個版本嘅譜面資料。</div>'}
+        <div class="meta" style="margin-top:8px">註：「舞舞 (FSD)」需由成績清單擷取到 sync 狀態；補漏或好友未記錄項目可能顯示未達成。v27 MAGiCAL 暫不猜測未確認漢字。</div>
+      </div>
+      ${plate.total ? `<div class="plate-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px">
+          <span class="section-title">未達成曲目清單</span>
+          <select id="sel-plate-crit">${plate.criteria.map((c) => `<option value="${esc(c.id)}" ${c.id === state.plateMissingCriterion ? 'selected' : ''}>檢視未達：${esc(c.label)}</option>`).join('')}</select>
+        </div>
+        ${missingHtml}
+      </div>` : ''}`;
+    } else if (state.statsSubTab === 'matrix') {
+      const rows = computeLevelRankMatrix(state.baseDb, allRecords, state.region, state.gameVer, state.showLowLevels);
+      const cell = (val, total) => {
+        const cls = total > 0 && val >= total ? 'num matrix-full' : 'num';
+        return `<td class="${cls}">${val}</td>`;
+      };
+      contentHtml = `<div class="plate-card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+          <span class="section-title">等級 × 評價累積完成度</span>
+          <label class="toggle-label"><input type="checkbox" id="chk-low-lv" ${state.showLowLevels ? 'checked' : ''} /><span>顯示低等級 (7–11+)</span></label>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr>
+            <th>等級</th><th class="num">總數</th><th class="num">已玩</th>
+            <th class="num">SSS+</th><th class="num">SSS</th><th class="num">SS+</th>
+            <th class="num">SS</th><th class="num">S+</th><th class="num">S</th>
+            <th class="num">AP</th><th class="num">FC</th>
+          </tr></thead>
+          <tbody>${rows
+            .map(
+              (r) => `<tr>
+                <td style="font-weight:800">${esc(r.bucket)}</td>
+                <td class="num" style="color:#94a3b8">${r.total || '-'}</td>
+                ${cell(r.played, r.total)}
+                ${cell(r.sssp, r.total)}${cell(r.sss, r.total)}${cell(r.ssp, r.total)}
+                ${cell(r.ss, r.total)}${cell(r.sp, r.total)}${cell(r.s, r.total)}
+                ${cell(r.ap, r.total)}${cell(r.fc, r.total)}
+              </tr>`
+            )
+            .join('')}</tbody>
+        </table></div>
+        <div class="meta" style="margin-top:8px">數字為累積達成張數（例如 SSS+ 同時計入 SSS～S）；全清會顯示綠色。</div>
+      </div>`;
+    } else if (state.statsSubTab === 'dxstars') {
+      const dxStats = computeDxStarStats(allRecords);
+      if (!dxStats.totalWithDx) {
+        contentHtml = `<div class="alert alert-warn">目前檢視嘅成績未包含 DX Score 數據（例如好友模式唔提供 DX Score，或係舊版快取）。請切換回自己模式並撳「重新擷取」後再睇。</div>`;
+      } else {
+        const bars = DX_STAR_DEFS.map((def) => {
+          const cnt = dxStats.counts[def.stars] || 0;
+          const pct = dxStats.totalWithDx ? (cnt / dxStats.totalWithDx) * 100 : 0;
+          return `<div class="bar-row">
+            <div class="bar-top">
+              <span style="color:${def.color};font-weight:800">${esc(def.label)}</span>
+              <span><b>${cnt}</b> 張 (${pct.toFixed(1)}%)</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, pct).toFixed(1)}%;background:${def.color}"></div></div>
+          </div>`;
+        }).join('');
+        const topRows = dxStats.topList
+          .map((r, i) => {
+            const recKey = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+            displayedRecordsMap.set(recKey, r);
+            return `<tr>
+              <td class="num">${i + 1}</td>
+              <td class="name-col"><button type="button" class="tbl-song-btn" data-detail-key="${esc(recKey)}">${esc(r.songName)}</button></td>
+              <td><span class="badge ${r.chartType === ChartType.DX ? 'badge-dx' : 'badge-std'}">${esc(getChartTypeName(r.chartType))}</span></td>
+              <td style="color:${DIFF_COLORS[r.difficulty]};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</td>
+              <td class="num">${r.dxscore.player}/${r.dxscore.max}</td>
+              <td class="num" style="font-weight:800;color:#7dd3fc">${(r.dxscore.ratio * 100).toFixed(2)}%</td>
+              <td class="num" style="font-weight:800">✦${r.dxStars}</td>
+            </tr>`;
+          })
+          .join('');
+        contentHtml = `<div class="plate-card">
+          <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+            <span class="section-title">DX Score 星星分布</span>
+            <span class="meta">已收錄 ${dxStats.totalWithDx} / ${dxStats.totalPlayed} 張 · 平均比例 <b style="color:#7dd3fc">${dxStats.avgRatio.toFixed(2)}%</b></span>
+          </div>
+          ${bars}
+          <div class="meta" style="margin-top:6px">註：✦1–✦5 為 maimai DX 官方分級；✦6 (99%+) / ✦7 (100%) 為社群進階統計標準。</div>
+        </div>
+        <div class="plate-card">
+          <div class="section-title" style="margin-bottom:8px">DX 比例最高前 15 張</div>
+          <div class="table-wrap"><table>
+            <thead><tr><th class="num">#</th><th>歌曲</th><th>類型</th><th>難度</th><th class="num">DX 分數</th><th class="num">比例</th><th class="num">星數</th></tr></thead>
+            <tbody>${topRows}</tbody>
+          </table></div>
+        </div>`;
+      }
+    } else if (state.statsSubTab === 'tags') {
+      if (!state.dxrMeta) {
+        contentHtml = `<div class="plate-card" style="text-align:center;padding:24px 14px">
+          <div style="font-size:15px;font-weight:800;margin-bottom:6px">尚未載入 DXRating 譜面配置標籤</div>
+          <div class="meta" style="margin-bottom:12px">${state.dxrMetaError ? esc(state.dxrMetaError) : '載入一次後會快取喺本地 24 小時，即可分析錯位、轉圈、絕讚段、散打等配置嘅強弱表現。'}</div>
+          <button type="button" class="btn btn-primary" id="btn-stats-load-meta" ${state.dxrMetaLoading ? 'disabled' : ''}>${state.dxrMetaLoading ? '載入中...' : '🏷️ 立即載入 DXRating 標籤數據'}</button>
+        </div>`;
+      } else {
+        const tagStats = computeTagStats(allRecords, state.dxrMeta);
+        if (!tagStats.length) {
+          contentHtml = `<div class="alert alert-warn">目前成績未配對到任何 DXRating 標籤譜面（多數標籤集中喺高難度 Master / Re:Master）。</div>`;
+        } else {
+          contentHtml = `<div class="plate-card">
+            <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;margin-bottom:10px">
+              <span class="section-title">配置標籤強弱分析（各組按平均達成率由弱至強）</span>
+              <span class="meta">共配對 ${tagStats.length} 個標籤</span>
+            </div>
+            ${tagStats
+              .map(
+                (t) => `<details class="tag-detail-item" style="--tag-color:${esc(t.color)}">
+                  <summary style="cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+                    <span><b style="color:${esc(t.color)}">${esc(t.name)}</b> <span class="meta">(${esc(t.groupName)} · ${t.count} 張)</span></span>
+                    <span style="font-variant-numeric:tabular-nums">平均 <b>${t.avgAchv.toFixed(3)}%</b> · R <b>${t.avgRating.toFixed(1)}</b> · SSS+ <b>${t.sssp}</b></span>
+                  </summary>
+                  ${t.desc ? `<div class="meta" style="margin-top:6px;line-height:1.45">${formatTagDescHtml(t.desc)}</div>` : ''}
+                  <div style="margin-top:8px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px">
+                    <div>
+                      <div style="font-size:11px;font-weight:800;color:#4ade80;margin-bottom:4px">表現最好 Top 3</div>
+                      ${t.best
+                        .map((r) => {
+                          const rk = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+                          displayedRecordsMap.set(rk, r);
+                          return `<div class="missing-item" role="button" tabindex="0" data-detail-key="${esc(rk)}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.songName)} (${esc(DIFF_SHORT[r.difficulty])})</span><span style="flex-shrink:0;color:#4ade80">${r.achievement.toFixed(3)}%</span></div>`;
+                        })
+                        .join('')}
+                    </div>
+                    <div>
+                      <div style="font-size:11px;font-weight:800;color:#f87171;margin-bottom:4px">較弱 / 可重點練 3 首</div>
+                      ${t.worst
+                        .map((r) => {
+                          const rk = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+                          displayedRecordsMap.set(rk, r);
+                          return `<div class="missing-item" role="button" tabindex="0" data-detail-key="${esc(rk)}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(r.songName)} (${esc(DIFF_SHORT[r.difficulty])})</span><span style="flex-shrink:0;color:#fca5a5">${r.achievement.toFixed(3)}%</span></div>`;
+                        })
+                        .join('')}
+                    </div>
+                  </div>
+                </details>`
+              )
+              .join('')}
+          </div>`;
+        }
+      }
+    }
+
+    $res.innerHTML = subtabsHtml + contentHtml;
+    $res.querySelectorAll('.subtab').forEach((btn) => {
+      btn.onclick = () => {
+        state.statsSubTab = btn.dataset.subtab;
+        renderResults();
+        if (state.statsSubTab === 'tags' && !state.dxrMeta) {
+          ensureDxrMeta(false);
+        }
+      };
+    });
+    const $pv = shadow.getElementById('sel-plate-ver');
+    if ($pv) $pv.onchange = (e) => { state.plateVer = e.target.value; renderResults(); };
+    const $pc = shadow.getElementById('sel-plate-crit');
+    if ($pc) $pc.onchange = (e) => { state.plateMissingCriterion = e.target.value; renderResults(); };
+    const $low = shadow.getElementById('chk-low-lv');
+    if ($low) $low.onchange = (e) => { state.showLowLevels = e.target.checked; renderResults(); };
+    const $stLoad = shadow.getElementById('btn-stats-load-meta');
+    if ($stLoad) $stLoad.onclick = () => ensureDxrMeta(false);
+  }
+
+  function renderArcadeListOnly() {
+    const $list = shadow.getElementById('arcade-list-area');
+    if (!$list) return;
+    if (state.arcadesLoading) {
+      $list.innerHTML = '<div style="padding:26px;text-align:center;color:#94a3b8;font-size:13px;">正在從 DXRating v1 下載全球 maimai 機舖資料...</div>';
+      return;
+    }
+    if (!Array.isArray(state.arcadesList) || !state.arcadesList.length) {
+      $list.innerHTML = `<div class="empty" style="padding:26px 14px">
+        <h3>尚未載入機舖資料</h3>
+        <p>${state.arcadesError ? esc(state.arcadesError) : '點擊上方「↻ 更新機舖」即可下載最新機舖位置與機台數量。'}</p>
+      </div>`;
+      return;
+    }
+
+    const q = state.arcadeSearch.trim().toLowerCase();
+    const country = state.arcadeCountry;
+    let filtered = state.arcadesList.filter((v) => {
+      if (country !== 'ALL' && v.c !== country) return false;
+      if (q) {
+        const hay = `${v.n} ${v.r} ${v.a}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (state.userCoords) {
+      const { lat, lng } = state.userCoords;
+      filtered = filtered.map((v) => ({
+        ...v,
+        _dist:
+          typeof v.la === 'number' && typeof v.lo === 'number'
+            ? haversineKm(lat, lng, v.la, v.lo)
+            : Infinity,
+      }));
+      filtered.sort((a, b) => a._dist - b._dist || (b.m || 0) - (a.m || 0));
+    } else {
+      filtered = filtered.slice().sort((a, b) => (b.m || 0) - (a.m || 0) || a.n.localeCompare(b.n));
+    }
+
+    const totalMachines = filtered.reduce((acc, v) => acc + (v.m || 0), 0);
+    const shown = filtered.slice(0, 100);
+    const cardsHtml = shown
+      .map((v) => {
+        const hasCoords = typeof v.la === 'number' && typeof v.lo === 'number';
+        const appleUrl = hasCoords
+          ? `https://maps.apple.com/?q=${encodeURIComponent(v.n)}&ll=${v.la},${v.lo}`
+          : `https://maps.apple.com/?q=${encodeURIComponent(`${v.n} ${v.a}`)}`;
+        const googleUrl = hasCoords
+          ? `https://www.google.com/maps/search/?api=1&query=${v.la},${v.lo}`
+          : `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${v.n} ${v.a}`)}`;
+        const distBadge =
+          typeof v._dist === 'number' && Number.isFinite(v._dist)
+            ? `<span class="badge badge-dist">${v._dist < 1 ? `${Math.round(v._dist * 1000)} m` : `${v._dist.toFixed(1)} km`}</span>`
+            : '';
+        return `<div class="arcade-card">
+          <div class="arcade-name">${esc(v.n)}</div>
+          <div class="arcade-badges">
+            ${v.m ? `<span class="badge badge-cnt">${v.m} 台</span>` : ''}
+            ${distBadge}
+            ${v.rg ? `<span class="badge badge-reg">${esc(v.rg)}</span>` : ''}
+            ${v.r ? `<span class="badge" style="background:#0f172a;color:#cbd5e1;border:1px solid #334155">${esc(v.r)}</span>` : ''}
+            ${country === 'ALL' ? `<span class="badge" style="background:#0f172a;color:#94a3b8;border:1px solid #334155">${esc(v.c)}</span>` : ''}
+          </div>
+          ${v.a ? `<div class="arcade-addr">${esc(v.a)}</div>` : ''}
+          <div class="arcade-links">
+            <a class="arcade-link" href="${esc(appleUrl)}" target="_blank" rel="noopener noreferrer">Apple Maps ↗</a>
+            <a class="arcade-link" href="${esc(googleUrl)}" target="_blank" rel="noopener noreferrer">Google Maps ↗</a>
+            ${v.t ? `<span class="meta" style="margin-left:auto;align-self:center;font-size:10.5px">${esc(v.t)}</span>` : ''}
+          </div>
+        </div>`;
+      })
+      .join('');
+
+    const summary = `<div class="meta" style="margin-bottom:8px">找到 <b>${filtered.length}</b> 間機舖${totalMachines ? ` · 共約 <b>${totalMachines}</b> 台` : ''}${state.arcadesFetchedAt ? ` · 快取時間：${esc(formatTime(state.arcadesFetchedAt))}` : ''}${state.userCoords ? ' · 已按 GPS 距離排序' : ' · 預設按機台數排序'}</div>`;
+    const capNote =
+      filtered.length > 100
+        ? `<div class="meta" style="text-align:center;margin-top:10px">為保持流暢只顯示前 100 間（目前共 ${filtered.length} 間），請輸入地區/店名縮小範圍。</div>`
+        : '';
+    $list.innerHTML = summary + (shown.length ? `<div class="arcades-grid">${cardsHtml}</div>` : '<div class="empty" style="padding:20px">找不到符合條件嘅機舖。</div>') + capNote;
+  }
+
+  function renderArcadesTab($res) {
+    const counts = {};
+    if (Array.isArray(state.arcadesList)) {
+      for (const v of state.arcadesList) {
+        counts[v.c] = (counts[v.c] || 0) + 1;
+      }
+    }
+    const extraCodes = Object.keys(counts)
+      .filter((c) => !COUNTRY_PRIORITY.includes(c))
+      .sort((a, b) => counts[b] - counts[a]);
+    const allCodes = COUNTRY_PRIORITY.filter((c) => !state.arcadesList || counts[c]).concat(extraCodes);
+
+    const opts = allCodes
+      .map(
+        (c) =>
+          `<option value="${esc(c)}" ${state.arcadeCountry === c ? 'selected' : ''}>${esc(COUNTRY_LABELS[c] || c)}${counts[c] ? ` (${counts[c]})` : ''}</option>`
+      )
+      .concat([
+        `<option value="ALL" ${state.arcadeCountry === 'ALL' ? 'selected' : ''}>${esc(COUNTRY_LABELS.ALL)}${state.arcadesList ? ` (${state.arcadesList.length})` : ''}</option>`,
+      ])
+      .join('');
+
+    $res.innerHTML = `
+      <div class="section-head">
+        <span class="section-title">📍 附近 maimai DX 機舖（資料來源：DXRating v1）</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button type="button" class="btn btn-primary" id="btn-arcade-gps" ${state.gpsLoading ? 'disabled' : ''}>${state.gpsLoading ? '定位中...' : state.userCoords ? '📍 重新定位' : '📍 按距離排序'}</button>
+          <button type="button" class="btn" id="btn-arcade-refresh" ${state.arcadesLoading ? 'disabled' : ''}>${state.arcadesLoading ? '載入中...' : '↻ 更新機舖'}</button>
+        </div>
+      </div>
+      ${state.arcadesError ? `<div class="alert alert-err">⚠️ ${esc(state.arcadesError)}</div>` : ''}
+      <div class="toolbar" style="margin-top:8px">
+        <div class="filters">
+          <select id="sel-arcade-country">${opts}</select>
+          <input type="text" id="inp-arcade-search" placeholder="搜尋店名 / 地區 / 地址..." value="${esc(state.arcadeSearch)}" style="width:210px" />
+        </div>
+      </div>
+      <div id="arcade-list-area"></div>
+    `;
+
+    renderArcadeListOnly();
+
+    shadow.getElementById('btn-arcade-gps').onclick = requestUserLocation;
+    shadow.getElementById('btn-arcade-refresh').onclick = () => ensureArcades(true);
+    shadow.getElementById('sel-arcade-country').onchange = (e) => {
+      state.arcadeCountry = e.target.value;
+      savePrefs({ arcadeCountry: state.arcadeCountry });
+      renderArcadeListOnly();
+    };
+    const $as = shadow.getElementById('inp-arcade-search');
+    if ($as) {
+      let composing = false;
+      $as.addEventListener('compositionstart', () => { composing = true; });
+      $as.addEventListener('compositionend', (e) => {
+        composing = false;
+        state.arcadeSearch = e.target.value;
+        renderArcadeListOnly();
+      });
+      $as.addEventListener('input', (e) => {
+        if (composing) return;
+        state.arcadeSearch = e.target.value;
+        renderArcadeListOnly();
+      });
+    }
+  }
+
   function renderResults() {
     const $res = shadow.getElementById('results-area');
     if (!$res) return;
+    displayedRecordsMap.clear();
+
+    if (state.tab === 'arcades') {
+      renderArcadesTab($res);
+      return;
+    }
 
     if (state.tab === 'friends') {
       const fParts = [];
@@ -3223,6 +4560,11 @@
     const isFriendMode = state.mode === 'friend' && Boolean(state.selectedFriend);
     const d = isFriendMode ? state.friendRatingData : state.ratingData;
     if (!d || !d.newRecords) return;
+
+    if (state.tab === 'stats') {
+      renderStatsTab($res, d);
+      return;
+    }
 
     const out = [];
     if (state.tab === 'b50') {
@@ -3383,22 +4725,46 @@
   async function toggleModal(open) {
     state.open = open;
     $backdrop.classList.toggle('open', open);
-    if (open) {
-      render();
-      // 如果有快取但記憶體未有完整 ratingData（例如重新整理頁面後第一次打開）
-      if (state.rawRecords.length && (!state.ratingData || !state.ratingData.newRecords)) {
-        await ensureDbAndRecalc(true);
-      }
+    if (!open) {
+      closeDetailModal();
+      return;
+    }
+    render();
+    // 如果有快取但記憶體未有完整 ratingData（例如重新整理頁面後第一次打開）
+    if (state.rawRecords.length && (!state.ratingData || !state.ratingData.newRecords)) {
+      await ensureDbAndRecalc(true);
     }
   }
 
+  $body.addEventListener('click', (e) => {
+    const trigger = e.target && e.target.closest ? e.target.closest('[data-detail-key]') : null;
+    if (!trigger) return;
+    const rec = displayedRecordsMap.get(trigger.dataset.detailKey);
+    if (rec) openDetailModal(rec);
+  });
+  $body.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const trigger = e.target && e.target.closest ? e.target.closest('[data-detail-key]') : null;
+    if (!trigger || trigger.tagName === 'BUTTON' || trigger.tagName === 'A') return;
+    e.preventDefault();
+    const rec = displayedRecordsMap.get(trigger.dataset.detailKey);
+    if (rec) openDetailModal(rec);
+  });
+
+  $detailBackdrop.onclick = (e) => {
+    if (e.target === $detailBackdrop) closeDetailModal();
+  };
   $fab.onclick = () => toggleModal(!state.open);
   $backdrop.onclick = (e) => {
     if (e.target === $backdrop) toggleModal(false);
   };
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && state.open) {
-      toggleModal(false);
+    if (e.key === 'Escape') {
+      if (state.detailRecord) {
+        closeDetailModal();
+      } else if (state.open) {
+        toggleModal(false);
+      }
     } else if (e.altKey && (e.key === 'b' || e.key === 'B')) {
       e.preventDefault();
       toggleModal(!state.open);
