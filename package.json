@@ -1,0 +1,14 @@
+{
+  "name": "maimai-b50-userscript",
+  "version": "2.0.0",
+  "private": true,
+  "description": "maimai DX B50 Private Userscript with precompiled static bundles, delta sync, lazy boot, and IndexedDB cover cache",
+  "type": "module",
+  "scripts": {
+    "build:data": "node scripts/build-static-data.mjs",
+    "build:script": "node scripts/build-userscript.mjs",
+    "build": "node scripts/build-userscript.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "bench": "node scripts/benchmark.mjs"
+  }
+}
