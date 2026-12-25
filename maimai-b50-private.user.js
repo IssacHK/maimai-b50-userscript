@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         maimai DX B50 直觀檢視器 (Private)
 // @namespace    local.maimai.b50.private
-// @version      1.7.0
-// @description  maimai DX B50/好友 B50、定數、DXRating 標籤/別名、名牌板統計、定數完成表＋一鍵匯出 B50/等級 PNG 總結圖、未玩過推分新歌推薦、遊玩次數排行、香港中文機舖地圖。
+// @version      1.8.0
+// @description  maimai DX B50/好友 B50、正方形格仔大選單、定數、DXRating 標籤/別名、名牌板統計、定數完成表＋一鍵匯出 B50/等級 PNG 總結圖、未玩過推分新歌推薦、遊玩次數排行、香港中文機舖地圖。
 // @match        https://maimaidx.jp/maimai-mobile/*
 // @match        https://maimaidx-eng.com/maimai-mobile/*
 // @grant        none
@@ -2867,28 +2867,91 @@
     .diff-neg { color: #f87171; font-weight: 700; }
     .toolbar {
       display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .nav-head {
+      display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      flex-wrap: wrap;
-      margin-bottom: 12px;
-    }
-    .tabs { display: flex; gap: 6px; flex-wrap: wrap; }
-    .tab {
-      padding: 6px 12px;
-      border-radius: 8px;
       font-size: 12px;
-      font-weight: 700;
-      border: 1px solid transparent;
-      background: #1e293b;
       color: #94a3b8;
+    }
+    .nav-current { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: #cbd5e1; min-width: 0; }
+    .nav-current b { color: #f8fafc; }
+    .nav-toggle-btn {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 700;
+      border: 1px solid rgba(148, 163, 184, 0.28);
+      background: #1e293b;
+      color: #cbd5e1;
       cursor: pointer;
+      flex-shrink: 0;
     }
+    .nav-toggle-btn:hover { border-color: #38bdf8; color: #f8fafc; }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(9, minmax(0, 1fr));
+      gap: 9px;
+      width: 100%;
+    }
+    .tabs.two-up { grid-template-columns: repeat(2, minmax(0, 136px)); }
+    .tab {
+      position: relative;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      aspect-ratio: 1 / 0.96;
+      padding: 10px 6px;
+      border-radius: 15px;
+      border: 1.5px solid rgba(148, 163, 184, 0.22);
+      background: linear-gradient(155deg, rgba(30, 41, 59, 0.96), rgba(15, 23, 42, 0.96));
+      color: #cbd5e1;
+      text-align: center;
+      cursor: pointer;
+      box-shadow: 0 4px 12px rgba(2, 6, 23, 0.35);
+      transition: transform 0.12s, border-color 0.15s, box-shadow 0.15s, background 0.15s;
+    }
+    .tab:hover { border-color: var(--tab-accent, #38bdf8); transform: translateY(-1px); }
+    .tab:active { transform: scale(0.96); }
+    .tab:focus-visible { outline: 2px solid var(--tab-accent, #38bdf8); outline-offset: 2px; }
     .tab.active {
-      background: #334155;
+      background: linear-gradient(155deg, var(--tab-bg-active, rgba(56, 189, 248, 0.24)), rgba(15, 23, 42, 0.96));
       color: #f8fafc;
-      border-color: #38bdf8;
+      border-color: var(--tab-accent, #38bdf8);
+      box-shadow: 0 0 0 1px var(--tab-accent, #38bdf8), 0 8px 20px rgba(0, 0, 0, 0.45);
     }
+    .tab.active::after {
+      content: '';
+      position: absolute;
+      top: 7px;
+      right: 7px;
+      width: 7px;
+      height: 7px;
+      border-radius: 999px;
+      background: var(--tab-accent, #38bdf8);
+      box-shadow: 0 0 8px var(--tab-accent, #38bdf8);
+    }
+    .tab-ico {
+      width: 40px;
+      height: 40px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 12px;
+      background: var(--tab-bg, rgba(56, 189, 248, 0.14));
+      font-size: 21px;
+      line-height: 1;
+    }
+    .tab-lbl { font-size: 12.5px; font-weight: 800; line-height: 1.15; color: #f1f5f9; white-space: nowrap; }
+    .tab-sub { font-size: 10.5px; font-weight: 600; color: #94a3b8; font-variant-numeric: tabular-nums; line-height: 1.1; white-space: nowrap; }
     .filters { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
     .section-head {
       display: flex;
@@ -3155,9 +3218,51 @@
     .tag-detail-item { background: #1e293b; border-radius: 9px; padding: 7px 10px; border-left: 3px solid var(--tag-color, #7dd3fc); margin-top: 6px; font-size: 12px; }
     .tag-del { color: #64748b; text-decoration: line-through; }
     .alias-chip { display: inline-block; padding: 2px 7px; border-radius: 999px; background: #1e293b; border: 1px solid #334155; color: #cbd5e1; font-size: 11px; margin: 2px 3px 2px 0; }
-    .subtabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
-    .subtab { padding: 5px 11px; border-radius: 999px; font-size: 12px; font-weight: 700; border: 1px solid #334155; background: #1e293b; color: #94a3b8; cursor: pointer; }
-    .subtab.active { background: rgba(56, 189, 248, 0.16); color: #7dd3fc; border-color: #38bdf8; }
+    .subtabs {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      max-width: 680px;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .subtab {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      aspect-ratio: 1 / 0.82;
+      padding: 8px 6px;
+      border-radius: 13px;
+      border: 1.5px solid rgba(148, 163, 184, 0.22);
+      background: linear-gradient(155deg, rgba(30, 41, 59, 0.96), rgba(15, 23, 42, 0.96));
+      color: #cbd5e1;
+      text-align: center;
+      cursor: pointer;
+      transition: transform 0.12s, border-color 0.15s, box-shadow 0.15s, background 0.15s;
+    }
+    .subtab:hover { border-color: var(--tab-accent, #38bdf8); transform: translateY(-1px); }
+    .subtab:active { transform: scale(0.96); }
+    .subtab:focus-visible { outline: 2px solid var(--tab-accent, #38bdf8); outline-offset: 2px; }
+    .subtab.active {
+      background: linear-gradient(155deg, var(--tab-bg-active, rgba(56, 189, 248, 0.22)), rgba(15, 23, 42, 0.96));
+      color: #f8fafc;
+      border-color: var(--tab-accent, #38bdf8);
+      box-shadow: 0 0 0 1px var(--tab-accent, #38bdf8), 0 6px 16px rgba(0, 0, 0, 0.35);
+    }
+    .subtab-ico {
+      width: 32px;
+      height: 32px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 10px;
+      background: var(--tab-bg, rgba(56, 189, 248, 0.14));
+      font-size: 17px;
+      line-height: 1;
+    }
+    .subtab-lbl { font-size: 12px; font-weight: 800; line-height: 1.15; color: #f1f5f9; white-space: nowrap; }
+    .subtab-sub { font-size: 10px; font-weight: 600; color: #94a3b8; line-height: 1.1; white-space: nowrap; }
     .bar-row { margin-bottom: 9px; }
     .bar-top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
     .bar-track { height: 9px; border-radius: 999px; background: #0f172a; border: 1px solid rgba(148,163,184,0.14); overflow: hidden; }
@@ -3396,13 +3501,7 @@
       .stat-val { font-size: 18px; }
       .stat-label { font-size: 10.5px; margin-bottom: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .stat-sub { font-size: 10px; }
-      .toolbar { gap: 7px; margin-bottom: 9px; }
-      .tabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; width: 100%; padding-bottom: 2px; }
-      .tabs::-webkit-scrollbar { display: none; }
-      .tab { flex-shrink: 0; padding: 6px 12px; font-size: 12.5px; }
-      .subtabs { flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; }
-      .subtabs::-webkit-scrollbar { display: none; }
-      .subtab { flex-shrink: 0; padding: 6px 12px; font-size: 12.5px; }
+      .toolbar { gap: 8px; margin-bottom: 10px; }
       .section-head { margin: 10px 0 7px; }
       .section-title { font-size: 13.5px; }
       .section-sub { font-size: 11.5px; }
@@ -3418,6 +3517,17 @@
       }
       .header { padding-top: max(6px, env(safe-area-inset-top, 0px)); padding-bottom: 6px; }
       .stat-val { font-size: 17px; }
+      .tabs { grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 6px; }
+      .tabs.two-up { grid-template-columns: repeat(2, minmax(0, 112px)); }
+      .tab { aspect-ratio: 1 / 0.88; padding: 5px 2px; gap: 3px; border-radius: 11px; }
+      .tab-ico { width: 28px; height: 28px; font-size: 15px; border-radius: 8px; }
+      .tab-lbl { font-size: 10.5px; }
+      .tab-sub { display: none; }
+      .subtabs { grid-template-columns: repeat(5, minmax(0, 1fr)); max-width: none; gap: 6px; }
+      .subtab { aspect-ratio: auto; min-height: 52px; padding: 5px 4px; gap: 2px; border-radius: 11px; }
+      .subtab-ico { font-size: 16px; }
+      .subtab-lbl { font-size: 11px; }
+      .subtab-sub { display: none; }
       .cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
       .arcades-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .song-card { padding: 6px 8px; gap: 8px; }
@@ -3426,8 +3536,21 @@
       .plate-card table th, .plate-card table td { padding: 4px 5px; font-size: 11px; }
     }
     @media (max-width: 640px) and (orientation: portrait) {
-      /* 直屏：防 iOS 自動放大 (16px inputs) + 大字高可讀卡片與零橫向滾動堆疊表格 */
+      /* 直屏：防 iOS 自動放大 (16px inputs) + 3×3 正方形大格仔選單 + 大字高可讀卡片與堆疊表格 */
       select, input[type="text"], textarea { font-size: 16px; padding: 7px 10px; }
+      .nav-head { padding: 0 2px; }
+      .nav-toggle-btn { padding: 5px 11px; font-size: 12.5px; }
+      .tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+      .tabs.two-up { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 280px; }
+      .tab { aspect-ratio: 1 / 1; padding: 10px 6px; gap: 6px; border-radius: 16px; }
+      .tab-ico { width: 44px; height: 44px; font-size: 24px; border-radius: 13px; }
+      .tab-lbl { font-size: 13.5px; }
+      .tab-sub { font-size: 11px; }
+      .subtabs { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: none; gap: 8px; }
+      .subtab { aspect-ratio: 1 / 0.92; padding: 8px 4px; gap: 4px; border-radius: 14px; }
+      .subtab-ico { width: 34px; height: 34px; font-size: 19px; border-radius: 10px; }
+      .subtab-lbl { font-size: 12.5px; }
+      .subtab-sub { font-size: 10px; }
       .filters { width: 100%; }
       #inp-search, #inp-arcade-search, #inp-pc-search { flex: 1 1 140px; width: auto !important; min-width: 120px; }
       .filters .btn { padding: 8px 11px; font-size: 13px; }
@@ -3615,6 +3738,8 @@
     posterTitle: '',
     posterGenerating: false,
     unplayedSort: 'easiest', // easiest | potential
+    // v1.8.0 正方形格仔導航列收合狀態
+    navCollapsed: Boolean(savedPrefs.navCollapsed),
   };
 
   // 只從本地讀快取（唔會發網絡請求）
@@ -6315,18 +6440,40 @@
       state.tab !== 'arcades' &&
       state.tab !== 'stats' &&
       state.tab !== 'plays';
+    const navDefs = hasValidData
+      ? [
+          { id: 'b50', icon: '🏆', label: 'B50 總覽', sub: `${d.total} R`, accent: '#38bdf8', bg: 'rgba(56, 189, 248, 0.14)', bgActive: 'rgba(56, 189, 248, 0.24)' },
+          { id: 'new', icon: '✨', label: '新曲', sub: `${d.newRecords.length} 首`, accent: '#f472b6', bg: 'rgba(244, 114, 182, 0.14)', bgActive: 'rgba(244, 114, 182, 0.24)' },
+          { id: 'old', icon: '📀', label: '舊曲', sub: `${d.oldRecords.length} 首`, accent: '#818cf8', bg: 'rgba(129, 140, 248, 0.14)', bgActive: 'rgba(129, 140, 248, 0.24)' },
+          { id: 'all', icon: '📚', label: '全部', sub: `${d.newRecords.length + d.oldRecords.length} 首`, accent: '#a78bfa', bg: 'rgba(167, 139, 250, 0.14)', bgActive: 'rgba(167, 139, 250, 0.24)' },
+          { id: 'suggest', icon: '🚀', label: '推分建議', sub: '含未玩推薦', accent: '#34d399', bg: 'rgba(52, 211, 153, 0.14)', bgActive: 'rgba(52, 211, 153, 0.24)' },
+          { id: 'stats', icon: '📊', label: '統計', sub: '名牌/完成表', accent: '#fbbf24', bg: 'rgba(251, 191, 36, 0.14)', bgActive: 'rgba(251, 191, 36, 0.24)' },
+          { id: 'plays', icon: '🎯', label: '遊玩數', sub: '次數排行', accent: '#fb923c', bg: 'rgba(251, 146, 60, 0.14)', bgActive: 'rgba(251, 146, 60, 0.24)' },
+          { id: 'friends', icon: '👥', label: '好友 B50', sub: '最愛好友', accent: '#22d3ee', bg: 'rgba(34, 211, 238, 0.14)', bgActive: 'rgba(34, 211, 238, 0.24)' },
+          { id: 'arcades', icon: '📍', label: '機舖', sub: '地圖導航', accent: '#f87171', bg: 'rgba(248, 113, 113, 0.14)', bgActive: 'rgba(248, 113, 113, 0.24)' },
+        ]
+      : [
+          { id: 'friends', icon: '👥', label: '好友 B50', sub: '最愛好友', accent: '#22d3ee', bg: 'rgba(34, 211, 238, 0.14)', bgActive: 'rgba(34, 211, 238, 0.24)' },
+          { id: 'arcades', icon: '📍', label: '機舖', sub: '地圖導航', accent: '#f87171', bg: 'rgba(248, 113, 113, 0.14)', bgActive: 'rgba(248, 113, 113, 0.24)' },
+        ];
+    const activeNav = navDefs.find((n) => n.id === state.tab) || navDefs[0];
+    const showNavGrid = !hasValidData || !state.navCollapsed;
     parts.push(`<div class="toolbar">
-      <div class="tabs">
-        ${hasValidData ? `<button type="button" class="tab ${state.tab === 'b50' ? 'active' : ''}" data-tab="b50">B50 總覽</button>
-        <button type="button" class="tab ${state.tab === 'new' ? 'active' : ''}" data-tab="new">新曲 (${d.newRecords.length})</button>
-        <button type="button" class="tab ${state.tab === 'old' ? 'active' : ''}" data-tab="old">舊曲 (${d.oldRecords.length})</button>
-        <button type="button" class="tab ${state.tab === 'all' ? 'active' : ''}" data-tab="all">全部 (${d.newRecords.length + d.oldRecords.length})</button>
-        <button type="button" class="tab ${state.tab === 'suggest' ? 'active' : ''}" data-tab="suggest">推分建議</button>
-        <button type="button" class="tab ${state.tab === 'stats' ? 'active' : ''}" data-tab="stats">📊 統計</button>
-        <button type="button" class="tab ${state.tab === 'plays' ? 'active' : ''}" data-tab="plays">🎯 遊玩數</button>` : ''}
-        <button type="button" class="tab ${state.tab === 'friends' ? 'active' : ''}" data-tab="friends">👥 好友 B50</button>
-        <button type="button" class="tab ${state.tab === 'arcades' ? 'active' : ''}" data-tab="arcades">📍 機舖</button>
-      </div>
+      ${hasValidData ? `<div class="nav-head">
+        <span class="nav-current">${showNavGrid ? '功能選單' : `${activeNav.icon} 目前：<b>${esc(activeNav.label)}</b> <span class="meta">(${esc(activeNav.sub)})</span>`}</span>
+        <button type="button" class="nav-toggle-btn" id="btn-toggle-nav">${showNavGrid ? '▴ 收起格仔' : '⊞ 展開格仔'}</button>
+      </div>` : ''}
+      ${showNavGrid ? `<div class="tabs ${hasValidData ? '' : 'two-up'}">
+        ${navDefs
+          .map(
+            (n) => `<button type="button" class="tab ${state.tab === n.id ? 'active' : ''}" data-tab="${n.id}" style="--tab-accent:${n.accent};--tab-bg:${n.bg};--tab-bg-active:${n.bgActive}">
+              <span class="tab-ico" aria-hidden="true">${n.icon}</span>
+              <span class="tab-lbl">${esc(n.label)}</span>
+              <span class="tab-sub">${esc(n.sub)}</span>
+            </button>`
+          )
+          .join('')}
+      </div>` : ''}
       ${showFilters ? `<div class="filters">
         <input type="text" id="inp-search" placeholder="搜尋歌名/別名..." value="${esc(state.search)}" style="width:146px" />
         <select id="sel-diff">
@@ -6373,6 +6520,15 @@
     $body.innerHTML = parts.join('');
     bindFriendBanner();
     renderResults();
+
+    const $toggleNav = shadow.getElementById('btn-toggle-nav');
+    if ($toggleNav) {
+      $toggleNav.onclick = () => {
+        state.navCollapsed = !state.navCollapsed;
+        savePrefs({ navCollapsed: state.navCollapsed });
+        renderBody();
+      };
+    }
 
     $body.querySelectorAll('.tab').forEach((btn) => {
       btn.onclick = () => {
@@ -6573,13 +6729,22 @@
 
   function renderStatsTab($res, d) {
     const allRecords = d.newRecords.concat(d.oldRecords);
-    const subtabsHtml = `<div class="subtabs">
-      <button type="button" class="subtab ${state.statsSubTab === 'plates' ? 'active' : ''}" data-subtab="plates">🏅 名牌板</button>
-      <button type="button" class="subtab ${state.statsSubTab === 'matrix' ? 'active' : ''}" data-subtab="matrix">📊 等級矩陣</button>
-      <button type="button" class="subtab ${state.statsSubTab === 'board' ? 'active' : ''}" data-subtab="board">🧩 定數完成表</button>
-      <button type="button" class="subtab ${state.statsSubTab === 'dxstars' ? 'active' : ''}" data-subtab="dxstars">✦ DX 星星</button>
-      <button type="button" class="subtab ${state.statsSubTab === 'tags' ? 'active' : ''}" data-subtab="tags">🏷️ 配置強弱</button>
-    </div>`;
+    const subtabDefs = [
+      { id: 'plates', icon: '🏅', label: '名牌板', sub: '舞 / 真～廻', accent: '#fbbf24', bg: 'rgba(251, 191, 36, 0.14)', bgActive: 'rgba(251, 191, 36, 0.24)' },
+      { id: 'matrix', icon: '📊', label: '等級矩陣', sub: '累積達成', accent: '#38bdf8', bg: 'rgba(56, 189, 248, 0.14)', bgActive: 'rgba(56, 189, 248, 0.24)' },
+      { id: 'board', icon: '🧩', label: '定數完成表', sub: '封面 / 匯出圖', accent: '#f472b6', bg: 'rgba(244, 114, 182, 0.14)', bgActive: 'rgba(244, 114, 182, 0.24)' },
+      { id: 'dxstars', icon: '✦', label: 'DX 星星', sub: '✦1–✦7 統計', accent: '#c084fc', bg: 'rgba(192, 132, 252, 0.14)', bgActive: 'rgba(192, 132, 252, 0.24)' },
+      { id: 'tags', icon: '🏷️', label: '配置強弱', sub: '弱項分析', accent: '#34d399', bg: 'rgba(52, 211, 153, 0.14)', bgActive: 'rgba(52, 211, 153, 0.24)' },
+    ];
+    const subtabsHtml = `<div class="subtabs">${subtabDefs
+      .map(
+        (st) => `<button type="button" class="subtab ${state.statsSubTab === st.id ? 'active' : ''}" data-subtab="${st.id}" style="--tab-accent:${st.accent};--tab-bg:${st.bg};--tab-bg-active:${st.bgActive}">
+          <span class="subtab-ico" aria-hidden="true">${st.icon}</span>
+          <span class="subtab-lbl">${esc(st.label)}</span>
+          <span class="subtab-sub">${esc(st.sub)}</span>
+        </button>`
+      )
+      .join('')}</div>`;
 
     let contentHtml = '';
     if (state.statsSubTab === 'plates') {
