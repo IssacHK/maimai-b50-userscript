@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         maimai DX B50 直觀檢視器 (Private)
 // @namespace    local.maimai.b50.private
-// @version      1.5.0
-// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50（含歌曲封面）、定數顯示、DXRating 配置標籤/別名/譜面詳情、名牌板與統計、機舖地圖；開啟時自動修正手機 480px 縮小視窗，打直單手都睇得好清楚。
+// @version      1.6.0
+// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50、定數、DXRating 標籤/別名/譜面詳情、名牌板統計、遊玩次數排行（最多/最少）、香港中文機舖名單與距離排序；打直手機單手都睇得好清楚。
 // @match        https://maimaidx.jp/maimai-mobile/*
 // @match        https://maimaidx-eng.com/maimai-mobile/*
 // @grant        none
@@ -39,8 +39,18 @@
 
   const STORAGE_PREFIX = 'mai_b50_private_v1_';
   const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 小時
+  const PC_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 遊玩次數快取 30 日（支援續掃與手動重抓）
   const FETCH_DELAY_MS = 120; // 請求之間留少少間隔，避免短時間狂敲伺服器
   const MAX_AUX_CACHE_BYTES = 1.2 * 1024 * 1024; // 輔助快取上限 ~1.2 MB，避免爆 Safari localStorage 配額
+
+  const PC_COLOR_TIERS = [
+    { min: 41, bg: '#7dd3fc', fg: '#0c2238' },
+    { min: 21, bg: '#60a5fa', fg: '#0b1d36' },
+    { min: 11, bg: '#818cf8', fg: '#ffffff' },
+    { min: 6, bg: '#2dd4bf', fg: '#0b2926' },
+    { min: 3, bg: '#cbd5e1', fg: '#0f172a' },
+    { min: 0, bg: '#334155', fg: '#e2e8f0' },
+  ];
 
   const NUM_TOP_NEW = 15;
   const NUM_TOP_OLD = 35;
@@ -56,6 +66,7 @@
   };
   const DIFF_TEXT = ['BASIC', 'ADVANCED', 'EXPERT', 'MASTER', 'Re:MASTER', 'UTAGE'];
   const DIFF_SHORT = ['BAS', 'ADV', 'EXP', 'MAS', 'ReM', 'UTG'];
+  const DIFF_KEYS = ['basic', 'advanced', 'expert', 'master', 'remaster'];
   const DIFF_COLORS = ['#22c55e', '#f59e0b', '#ef4444', '#a855f7', '#e879f9', '#ec4899'];
 
   // DX 星星門檻（✦1–✦5 為遊戲內官方標準；✦6/✦7 為社群進階分級）
@@ -117,6 +128,69 @@
     ALL: '全部地區',
   };
   const COUNTRY_PRIORITY = ['HK', 'TW', 'JP', 'SG', 'MY', 'CN', 'KR', 'US', 'AU', 'PH', 'ID', 'VN'];
+
+  // 香港機舖繁體中文名稱與地址對照（整理自 CRITLOG 香港機廳一覽與香港機舖資訊 Wiki；日本保留日文，外國保留英文）
+  const HK_ARCADE_ZH = {
+    '168 GAME CENTRE': ['168遊戲機中心（牛頭角）', '九龍牛頭角道300-302號裕民中心地下', '觀塘區'],
+    'ELECTRONIC PLAZA': ['電子廣場遊戲機（深水埗）', '九龍深水埗福華街130號地下及閣樓', '深水埗區'],
+    'GAMEZONE(KWUN TONG PLAZA)': ['GameZone 遊戲天地（觀塘廣場）', '九龍觀塘開源道68號觀塘廣場1樓', '觀塘區'],
+    'GAMEZONE(MONG KOK)': ['GameZone 遊戲天地（旺角）', '九龍旺角亞皆老街65號旺角中心第一期地庫', '油尖旺區'],
+    'GOLD STAR(NATHAN ROAD)': ['金星遊戲機中心（油麻地彌敦道）', '九龍油麻地彌敦道557-559號永旺行地庫', '油尖旺區'],
+    'GOLD STAR(TSUEN WAN)': ['金星遊戲機中心（荃灣）', '新界荃灣青山公路荃灣段264-298號南豐中心3樓', '荃灣區'],
+    'GOLDEN ERA GAME CENTRE': ['金雞遊戲機（旺角金雞廣場）', '九龍旺角洗衣街39號金雞廣場2樓', '油尖旺區'],
+    'HOLLYWOOD GAME ZONE': ['荷李活遊戲城（鑽石山）', '九龍鑽石山龍蟠街3號荷里活廣場3樓383號舖', '黃大仙區'],
+    'HUNG MIN GAME CENTRE': ['紅棉遊戲機（元朗）', '新界元朗紅棉圍11-13號地下', '元朗區'],
+    'IGAME(TAI PO)': ['I-Game（大埔）', '新界大埔安祥路2號大埔體育會地庫', '大埔區'],
+    'INTERNATIONAL GAMES CENTRE': ['International Games Centre（西灣河太安樓）', '香港西灣河筲箕灣道57-87號太安樓地下A15、39-41號舖', '東區'],
+    'JUMBO GAME': ['Jumbo Game（香港仔）', '香港香港仔舊大街82號安輝大廈地庫', '南區'],
+    'LUCKY GAME CENTRE': ['幸運遊戲機中心 Lucky（佐敦）', '九龍佐敦吳松街166號鴻順大廈地下', '油尖旺區'],
+    'PIK FU GAME CENTRE': ['碧富遊戲機中心（葵涌）', '新界葵涌和宜合道26-30號和宜商場LG1號舖', '葵青區'],
+    'POWER CITY(TIN SHUI WAI)': ['活力城 Power City（天水圍嘉湖）', '新界天水圍天恩路12-18號嘉湖第一期地下G68-72號舖', '元朗區'],
+    'RETROCITY CONCEPT': ['RETROCITY CONCEPT（尖沙咀東好時中心）', '九龍尖沙咀東麼地道63號好時中心LG23號舖', '九龍城區'],
+    'SALEM GAME CENTRE': ['沙龍遊戲機中心（沙田）', '新界沙田瀝源街7號沙田娛樂城地下C2號舖', '沙田區'],
+    'SATURNEY MUSIC HOUSE': ['Saturney Music House（西營盤）', '香港西營盤正街18號503a', '中西區'],
+    'SILVERCORD AMUSEMENT & GAMES': ['新宿驛新港機城（尖沙咀新港中心）', '九龍尖沙咀廣東道30號新港中心地庫B03號舖', '油尖旺區'],
+    'SMART GAME(WAN CHAI)': ['Smart Game（灣仔）', '香港灣仔灣仔道230號佳誠大廈地下', '灣仔區'],
+    'SUPER KING GAME CENTRE': ['龍威遊戲機中心（長沙灣）', '九龍長沙灣元州街290-296號西岸國際大廈地庫', '深水埗區'],
+    'TIN TIN GAME CENTRE(TUEN MUN)': ['天天遊戲機中心（屯門）', '新界屯門青柏徑5號四寶大廈地下B號舖', '屯門區'],
+  };
+  const HK_REGION_ZH = {
+    'Central and Western': '中西區',
+    Eastern: '東區',
+    Southern: '南區',
+    'Wan Chai': '灣仔區',
+    'Kowloon City': '九龍城區',
+    'Kwun Tong': '觀塘區',
+    'Sham Shui Po': '深水埗區',
+    'Wong Tai Sin': '黃大仙區',
+    'Yau Tsim Mong': '油尖旺區',
+    'Kwai Tsing': '葵青區',
+    'Sha Tin': '沙田區',
+    'Tai Po': '大埔區',
+    'Tsuen Wan': '荃灣區',
+    'Tuen Mun': '屯門區',
+    'Yuen Long': '元朗區',
+  };
+  // 香港手動出發地（當 Safari 室內／Mac 定位唔到時，一撳即按距離排序）
+  const HK_REF_POINTS = [
+    ['旺角', 22.3193, 114.1694],
+    ['尖沙咀', 22.2976, 114.1722],
+    ['油麻地 / 佐敦', 22.3095, 114.171],
+    ['觀塘', 22.3122, 114.2266],
+    ['鑽石山', 22.34, 114.2016],
+    ['深水埗 / 長沙灣', 22.3335, 114.1591],
+    ['灣仔 / 銅鑼灣', 22.2778, 114.1778],
+    ['西灣河 / 太古', 22.282, 114.2216],
+    ['香港仔', 22.2485, 114.1558],
+    ['西營盤 / 中環', 22.2862, 114.1436],
+    ['荃灣', 22.3736, 114.1179],
+    ['葵涌', 22.3652, 114.1369],
+    ['沙田', 22.3827, 114.1897],
+    ['大埔', 22.4513, 114.1692],
+    ['元朗', 22.4445, 114.0273],
+    ['天水圍', 22.4576, 114.0046],
+    ['屯門', 22.3953, 113.973],
+  ];
 
   // 擷取順序：高難度優先
   const SELF_SCORE_URLS = [
@@ -1284,7 +1358,7 @@
     return records;
   }
 
-  async function fetchDifficultyScores(difficulty, url, gameVer, visitedKeys) {
+  async function fetchDifficultyScores(difficulty, url, gameVer, visitedKeys, backfillMap = null) {
     const doc = await fetchPage(url);
     const rows = Array.from(doc.querySelectorAll('.main_wrapper.t_c .m_15'));
     const records = [];
@@ -1309,8 +1383,20 @@
       const songName = extractSongNameFromListRow(row);
       const chartType = extractChartType(row);
       const lvText = getText(row.querySelector('.music_lv_block'));
+      const idxInput = row.querySelector('input[name="idx"]');
+      const idx = idxInput ? idxInput.value || null : null;
       const key = getSongKey(songName, currentGenre, chartType, difficulty);
-      if (visitedKeys.has(key)) continue;
+      if (visitedKeys.has(key)) {
+        // 若最近遊玩清單已先行寫入該譜面，補回 idx / sync / dxscore
+        const existing = backfillMap ? backfillMap.get(key) : null;
+        if (existing) {
+          if (!existing.idx && idx) existing.idx = idx;
+          if (!existing.sync) existing.sync = extractListSync(row);
+          if (!existing.dxscore) existing.dxscore = extractDxScore(row);
+          if (!existing.genre && currentGenre) existing.genre = currentGenre;
+        }
+        continue;
+      }
       visitedKeys.add(key);
 
       records.push({
@@ -1322,6 +1408,7 @@
         fcap: extractListApFc(row),
         sync: extractListSync(row),
         dxscore: extractDxScore(row),
+        idx,
         fallbackLevel: getMinConstant(gameVer, lvText),
         officialLvText: lvText,
         source: 'scoreList',
@@ -1331,7 +1418,7 @@
     return records;
   }
 
-  async function fetchRatingTargetFallback(gameVer, visitedKeys) {
+  async function fetchRatingTargetFallback(gameVer, visitedKeys, backfillMap = null) {
     const doc = path === RATING_TARGET_PATH ? document : await fetchPage(RATING_TARGET_PATH);
     const rows = Array.from(doc.querySelectorAll('.main_wrapper.t_c .m_15'));
     const records = [];
@@ -1345,7 +1432,11 @@
       const difficulty = extractChartDifficulty(row);
       const chartType = extractChartType(row);
       const key = getSongKey(songName, genre, chartType, difficulty);
-      if (visitedKeys.has(key)) continue;
+      if (visitedKeys.has(key)) {
+        const existing = backfillMap ? backfillMap.get(key) : null;
+        if (existing && !existing.idx && idx) existing.idx = idx;
+        continue;
+      }
       visitedKeys.add(key);
 
       const scoreBlocks = row.querySelectorAll('.music_score_block');
@@ -1362,6 +1453,7 @@
         fcap: null,
         sync: null,
         dxscore: null,
+        idx,
         fallbackLevel: getMinConstant(gameVer, lvText),
         officialLvText: lvText,
         source: 'ratingTarget',
@@ -1369,6 +1461,77 @@
       });
     }
     return records;
+  }
+
+  // 從 maimai-NET musicDetail/?idx=... 一次過解析該曲全部難度嘅 PLAY COUNT 與最後遊玩日期
+  function parseMusicDetailPlayCounts(doc) {
+    const result = {};
+    for (let diffIdx = 0; diffIdx < DIFF_KEYS.length; diffIdx++) {
+      const diffKey = DIFF_KEYS[diffIdx];
+      const block =
+        doc.getElementById(diffKey) || doc.querySelector(`.music_${diffKey}_score_back`);
+      if (!block) continue;
+      let pc = null;
+      let last = '';
+      block.querySelectorAll('tr').forEach((tr) => {
+        const tds = tr.querySelectorAll('td');
+        if (tds.length < 2) return;
+        const label = (tds[0].textContent || '').toLowerCase().replace(/[\s:\uff1a]/g, '');
+        const val = (tds[1].textContent || '').trim();
+        if (/playcount|プレイ回数/.test(label)) {
+          const parsed = parseInt(val.replace(/\D/g, ''), 10);
+          if (!Number.isNaN(parsed)) pc = parsed;
+        } else if (/lastplayed|最終プレイ/.test(label)) {
+          last = val;
+        }
+      });
+      if (pc !== null) {
+        result[diffIdx] = [pc, last];
+      }
+    }
+    return result;
+  }
+
+  function getPlayCountTier(pc) {
+    for (const tier of PC_COLOR_TIERS) {
+      if (pc >= tier.min) return tier;
+    }
+    return PC_COLOR_TIERS[PC_COLOR_TIERS.length - 1];
+  }
+
+  function normalizeArcadeKey(name) {
+    return String(name || '')
+      .toUpperCase()
+      .replace(/[＆&]/g, '&')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function localizeArcadeVenue(v) {
+    if (!v || v.c !== 'HK') {
+      return {
+        displayName: v?.n || '',
+        subEnName: '',
+        displayAddr: v?.a || '',
+        displayRegion: v?.r || '',
+      };
+    }
+    const zh = HK_ARCADE_ZH[normalizeArcadeKey(v.n)];
+    if (zh) {
+      const hasZhChars = /[\u4e00-\u9fff]/.test(zh[0]);
+      return {
+        displayName: zh[0],
+        subEnName: hasZhChars && zh[0].toLowerCase() !== String(v.n || '').toLowerCase() ? v.n : '',
+        displayAddr: zh[1] || v.a || '',
+        displayRegion: zh[2] || HK_REGION_ZH[v.r] || v.r || '',
+      };
+    }
+    return {
+      displayName: v.n || '',
+      subEnName: '',
+      displayAddr: v.a || '',
+      displayRegion: HK_REGION_ZH[v.r] || v.r || '',
+    };
   }
 
   // =========================================================================
@@ -2806,6 +2969,43 @@
     .badge-cnt { background: rgba(34, 197, 94, 0.18); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
     .badge-dist { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.35); }
     .badge-reg { background: rgba(168, 85, 247, 0.18); color: #d8b4fe; border: 1px solid rgba(168, 85, 247, 0.35); }
+    .arcade-en { font-size: 10.5px; color: #64748b; font-weight: 500; margin-top: -2px; }
+    .pc-scan-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 10px; }
+    .pc-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 8px; }
+    .pc-card {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: #1e293b;
+      border: 1px solid rgba(148, 163, 184, 0.16);
+      border-left: 4px solid var(--diff-color, #a855f7);
+      border-radius: 10px;
+      padding: 8px 10px;
+      cursor: pointer;
+      min-width: 0;
+    }
+    .pc-card:hover { border-color: rgba(148, 163, 184, 0.42); }
+    .pc-rank { font-size: 12px; font-weight: 800; color: #94a3b8; width: 28px; text-align: center; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+    .pc-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+    .pc-title { font-size: 13.5px; font-weight: 700; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pc-sub { font-size: 11px; color: #94a3b8; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .pc-bar-track { height: 5px; border-radius: 999px; background: #0f172a; overflow: hidden; margin-top: 2px; }
+    .pc-bar-fill { height: 100%; border-radius: 999px; }
+    .pc-pill {
+      flex-shrink: 0;
+      min-width: 52px;
+      text-align: center;
+      padding: 5px 8px;
+      border-radius: 10px;
+      font-weight: 900;
+      font-size: 15px;
+      line-height: 1.1;
+      font-variant-numeric: tabular-nums;
+    }
+    .pc-pill small { display: block; font-size: 9.5px; font-weight: 700; opacity: 0.85; }
+    .pc-mini-tag { color: #93c5fd; font-weight: 700; margin-left: 4px; }
+    .btn-danger { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.45); color: #fecaca; }
+    .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.3); }
     .toast {
       position: fixed;
       top: max(14px, env(safe-area-inset-top, 0px));
@@ -2908,9 +3108,11 @@
       /* 直屏：防 iOS 自動放大 (16px inputs) + 大字高可讀卡片與零橫向滾動堆疊表格 */
       select, input[type="text"], textarea { font-size: 16px; padding: 7px 10px; }
       .filters { width: 100%; }
-      #inp-search, #inp-arcade-search { flex: 1 1 140px; width: auto !important; min-width: 120px; }
+      #inp-search, #inp-arcade-search, #inp-pc-search { flex: 1 1 140px; width: auto !important; min-width: 120px; }
       .filters .btn { padding: 8px 11px; font-size: 13px; }
-      .cards-grid, .arcades-grid { grid-template-columns: 1fr; gap: 9px; }
+      .cards-grid, .arcades-grid, .pc-list { grid-template-columns: 1fr; gap: 9px; }
+      .pc-title { font-size: 14.5px; }
+      .pc-pill { min-width: 56px; font-size: 16px; }
       .song-card { padding: 10px 11px; gap: 11px; align-items: center; }
       .cover-wrap { flex: 0 0 64px; width: 64px; height: 64px; }
       .card-rank { font-size: 12.5px; }
@@ -3070,6 +3272,18 @@
     userCoords: null,
     gpsLoading: false,
     settingsOpen: false,
+    // v1.6.0 遊玩次數（按需掃描並快取 30 日，支援暫停/續掃）
+    playCounts: { byKey: {}, byIdx: {} },
+    pcScanning: false,
+    pcProgressText: '',
+    pcProgressPct: 0,
+    pcAbort: false,
+    pcError: '',
+    pcSort: 'desc', // desc | asc | recent
+    pcScope: 'all', // all | b50 | new | old
+    pcDiffFilter: 'all',
+    pcSearch: '',
+    pcSingleLoading: false,
   };
 
   // 只從本地讀快取（唔會發網絡請求）
@@ -3081,6 +3295,13 @@
   if (cachedArcades && cachedArcades.data && Array.isArray(cachedArcades.data.venues)) {
     state.arcadesList = cachedArcades.data.venues;
     state.arcadesFetchedAt = cachedArcades.data.fetchedAt || null;
+  }
+  const cachedPlayCounts = loadCachedWithTTL('play_counts_v1');
+  if (cachedPlayCounts && cachedPlayCounts.data && cachedPlayCounts.data.byKey) {
+    state.playCounts = {
+      byKey: cachedPlayCounts.data.byKey || {},
+      byIdx: cachedPlayCounts.data.byIdx || {},
+    };
   }
 
   // 啟動時先讀本地成績快取（唔會自動敲 maimai-NET 伺服器）
@@ -3338,30 +3559,218 @@
 
   function requestUserLocation() {
     if (!navigator.geolocation) {
-      state.arcadesError = '呢個瀏覽器唔支援 GPS 定位。';
+      state.arcadesError = '呢個瀏覽器唔支援 GPS 定位，請改用下面「選擇香港地區」按距離排序。';
       renderResults();
       return;
     }
+    const gpsBtn = shadow.getElementById('btn-arcade-gps');
+    if (gpsBtn) {
+      gpsBtn.disabled = true;
+      gpsBtn.textContent = '定位中...';
+    }
     state.gpsLoading = true;
     state.arcadesError = '';
-    renderResults();
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        state.userCoords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        state.gpsLoading = false;
-        showToast('已取得定位，按距離由近至遠排序');
-        renderResults();
-      },
-      (err) => {
-        state.gpsLoading = false;
+
+    const handleSuccess = (pos) => {
+      state.userCoords = { lat: pos.coords.latitude, lng: pos.coords.longitude, label: '目前位置' };
+      state.gpsLoading = false;
+      state.arcadesError = '';
+      showToast('已取得定位，按距離由近至遠排序');
+      renderResults();
+    };
+
+    const handleFinalError = (err) => {
+      state.gpsLoading = false;
+      const code = err && typeof err.code === 'number' ? err.code : 0;
+      const rawMsg = err?.message ? `（${err.message}）` : '';
+      if (code === 1) {
         state.arcadesError =
-          err && err.code === 1
-            ? '定位權限被拒絕，請喺 Safari 設定容許此網站存取位置。'
-            : `未能取得定位：${err?.message || '未知錯誤'}`;
-        renderResults();
+          `Safari 拒絕咗定位權限 [代碼 1]${rawMsg}。iOS 請同時檢查：「設定 → 私隱與保安 → 定位服務 → Safari 網站（使用 App 期間）」及「設定 → App → Safari → 位置」。Mac 請檢查：「系統設定 → 私隱與保安 → 定位服務 → Safari」（並確認開啟 Wi-Fi）。亦可直接揀下面「香港地區」計距離。`;
+      } else if (code === 2) {
+        state.arcadesError =
+          `Safari 暫時搵唔到位置 [代碼 2 / POSITION_UNAVAILABLE]${rawMsg}（常見於室內、無 GPS 訊號或 Mac 未開 Wi-Fi）。建議直接用下面「香港地區」快速排序！`;
+      } else if (code === 3) {
+        state.arcadesError =
+          `Safari 定位逾時 [代碼 3 / TIMEOUT]${rawMsg}。請移近窗邊／室外再試，或直接揀下面「香港地區」快速排序！`;
+      } else {
+        state.arcadesError = `未能取得定位${rawMsg}。建議直接揀下面「香港地區」快速排序！`;
+      }
+      renderResults();
+    };
+
+    // 重要：必須喺點擊事件同步調用 getCurrentPosition，避免 Safari 遺失手勢權限；
+    // 先試快速 Wi-Fi/快取定位，若遇代碼 2/3 自動重試高精度定位。
+    navigator.geolocation.getCurrentPosition(
+      handleSuccess,
+      (err1) => {
+        if (err1 && err1.code === 1) {
+          handleFinalError(err1);
+          return;
+        }
+        const btn2 = shadow.getElementById('btn-arcade-gps');
+        if (btn2) btn2.textContent = '重試高精度定位...';
+        navigator.geolocation.getCurrentPosition(handleSuccess, handleFinalError, {
+          enableHighAccuracy: true,
+          timeout: 18000,
+          maximumAge: 0,
+        });
       },
-      { enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 }
+      { enableHighAccuracy: false, timeout: 12000, maximumAge: 600000 }
     );
+  }
+
+  function savePlayCountsCache() {
+    saveCachedWithSizeGuard('play_counts_v1', state.playCounts, PC_CACHE_TTL_MS);
+  }
+
+  function getPlayCountEntry(rec) {
+    if (!rec || !state.playCounts || !state.playCounts.byKey) return null;
+    const k = getSongKey(rec.songName, rec.genre, rec.chartType, rec.difficulty);
+    const val = state.playCounts.byKey[k];
+    return Array.isArray(val) && typeof val[0] === 'number' ? val : null;
+  }
+
+  // 一張 musicDetail 頁面包含該曲該類型全部難度（BAS..ReM），一次過寫入快取
+  function applyPlayCountsForIdx(idx, doc, sampleRecs) {
+    const parsed = parseMusicDetailPlayCounts(doc);
+    let hitCount = 0;
+    const sample = sampleRecs[0];
+    if (sample) {
+      for (const [diffStr, tuple] of Object.entries(parsed)) {
+        const diff = parseInt(diffStr, 10);
+        const k = getSongKey(sample.songName, sample.genre, sample.chartType, diff);
+        state.playCounts.byKey[k] = tuple;
+        hitCount++;
+      }
+    }
+    state.playCounts.byIdx[idx] = Date.now();
+    return hitCount;
+  }
+
+  async function fetchSinglePlayCount(rec) {
+    if (!rec || !rec.idx || state.pcSingleLoading) return;
+    state.pcSingleLoading = true;
+    renderDetailModal();
+    try {
+      const doc = await fetchPage(`/maimai-mobile/record/musicDetail/?idx=${encodeURIComponent(rec.idx)}`);
+      const n = applyPlayCountsForIdx(rec.idx, doc, [rec]);
+      savePlayCountsCache();
+      showToast(n ? '已讀取該曲全部難度遊玩次數' : '頁面未顯示遊玩次數');
+    } catch (e) {
+      showToast(`讀取失敗：${e.message || e}`);
+    } finally {
+      state.pcSingleLoading = false;
+      if (state.detailRecord) renderDetailModal();
+      if (state.tab === 'plays' || state.tab === 'b50') renderResults();
+    }
+  }
+
+  function buildPlayCountQueue(scope) {
+    const d = state.ratingData;
+    let sourceRecords = state.rawRecords || [];
+    const force = scope === 'b50_force';
+    if (scope === 'b50' || scope === 'b50_force') {
+      sourceRecords = d && d.newRecords
+        ? d.newRecords.slice(0, d.newTopCount).concat(d.oldRecords.slice(0, d.oldTopCount))
+        : [];
+    } else if (scope === '13plus') {
+      sourceRecords = d && d.newRecords
+        ? d.newRecords.concat(d.oldRecords).filter((r) => r.level >= 13.0)
+        : [];
+    }
+    const byIdx = new Map();
+    for (const r of sourceRecords) {
+      if (!r || !r.idx) continue;
+      if (!byIdx.has(r.idx)) byIdx.set(r.idx, []);
+      byIdx.get(r.idx).push(r);
+    }
+    const queue = [];
+    byIdx.forEach((recs, idx) => {
+      if (!force && state.playCounts.byIdx[idx]) return;
+      queue.push({ idx, recs });
+    });
+    return queue;
+  }
+
+  function setPcProgress(text, pct) {
+    state.pcProgressText = text;
+    state.pcProgressPct = pct;
+    const fill = shadow.getElementById('pc-prog-fill');
+    const lbl = shadow.getElementById('pc-prog-label');
+    const pctEl = shadow.getElementById('pc-prog-pct');
+    if (fill && lbl && pctEl) {
+      fill.style.width = `${pct}%`;
+      lbl.textContent = text;
+      pctEl.textContent = `${Math.round(pct)}%`;
+    }
+  }
+
+  async function runPlayCountScan(scope) {
+    if (state.pcScanning || state.loading) return;
+    const queue = buildPlayCountQueue(scope);
+    if (!queue.length) {
+      showToast('呢個範圍已經全部掃描完畢！');
+      return;
+    }
+    state.pcScanning = true;
+    state.pcAbort = false;
+    state.pcError = '';
+    state.pcProgressText = `準備讀取 ${queue.length} 首歌曲頁面...`;
+    state.pcProgressPct = 0;
+    renderResults();
+
+    let done = 0;
+    let failed = 0;
+    let fatalErr = null;
+    let cursor = 0;
+    const concurrency = Math.min(2, queue.length);
+
+    const worker = async () => {
+      while (cursor < queue.length && !state.pcAbort && !fatalErr) {
+        const item = queue[cursor++];
+        try {
+          const doc = await fetchPage(`/maimai-mobile/record/musicDetail/?idx=${encodeURIComponent(item.idx)}`);
+          applyPlayCountsForIdx(item.idx, doc, item.recs);
+        } catch (e) {
+          const msg = e?.message || String(e);
+          if (/登入狀態已失效|HTTP 503/.test(msg)) {
+            fatalErr = msg;
+            break;
+          }
+          failed++;
+          console.warn('[B50 Private] playCount fetch failed:', item.idx, msg);
+        }
+        done++;
+        if (done % 10 === 0) {
+          savePlayCountsCache();
+        }
+        setPcProgress(
+          `讀取遊玩次數 ${done} / ${queue.length} 首${failed ? `（略過 ${failed}）` : ''}...`,
+          (done / queue.length) * 100
+        );
+        if (cursor < queue.length && !state.pcAbort && !fatalErr) {
+          await sleep(300 + Math.floor(Math.random() * 160));
+        }
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: concurrency }, worker));
+      savePlayCountsCache();
+      if (fatalErr) {
+        state.pcError = `掃描中止（已儲存進度）：${fatalErr}`;
+      } else if (state.pcAbort) {
+        showToast(`已暫停並儲存進度（${done}/${queue.length} 首）`);
+      } else {
+        showToast(`完成！已讀取 ${done - failed} 首歌曲嘅遊玩次數`);
+        if (failed > 0) state.pcError = `有 ${failed} 首歌曲頁面暫時讀取失敗，可再撳掃描補漏。`;
+      }
+    } finally {
+      state.pcScanning = false;
+      state.pcAbort = false;
+      state.pcProgressPct = 0;
+      renderResults();
+    }
   }
 
   function openDetailModal(rec) {
@@ -3468,6 +3877,23 @@
         <div class="detail-box"><div class="detail-box-label">DX 星星</div><div class="detail-box-val">${dxInfo ? `✦${dxStars} (${(dxInfo.ratio * 100).toFixed(1)}%)` : '-'}</div></div>
       </div>` : `<div class="alert alert-warn" style="margin-top:10px">尚未遊玩呢張譜面。</div>`}
 
+      ${(() => {
+        const pcEntry = getPlayCountEntry(r);
+        if (pcEntry) {
+          return `<div class="detail-meta-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+            <div class="detail-box"><div class="detail-box-label">遊玩次數</div><div class="detail-box-val" style="color:#7dd3fc">${pcEntry[0]} 次</div></div>
+            <div class="detail-box"><div class="detail-box-label">最後遊玩</div><div class="detail-box-val">${esc(pcEntry[1] || '-')}</div></div>
+          </div>`;
+        }
+        if (r.idx && state.mode !== 'friend') {
+          return `<div style="margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:8px;background:#1e293b;border:1px solid rgba(148,163,184,0.16);border-radius:9px;padding:7px 10px">
+            <span class="meta">尚未讀取此譜面嘅遊玩次數</span>
+            <button type="button" class="btn" id="btn-detail-load-pc" ${state.pcSingleLoading ? 'disabled' : ''}>${state.pcSingleLoading ? '讀取中...' : '🎯 讀取次數'}</button>
+          </div>`;
+        }
+        return '';
+      })()}
+
       ${meta ? `<div class="detail-meta-grid">
         <div class="detail-box"><div class="detail-box-label">BPM</div><div class="detail-box-val">${meta.bpm || '-'}</div></div>
         <div class="detail-box"><div class="detail-box-label">發售 / 上架日</div><div class="detail-box-val">${esc(meta.releaseDate || '-')}</div></div>
@@ -3491,6 +3917,8 @@
     if (c2) c2.onclick = closeDetailModal;
     const lm = shadow.getElementById('btn-detail-load-meta');
     if (lm) lm.onclick = () => ensureDxrMeta(false);
+    const lpc = shadow.getElementById('btn-detail-load-pc');
+    if (lpc) lpc.onclick = () => fetchSinglePlayCount(r);
   }
 
   async function runFriendFetch(friend, force = false) {
@@ -3629,11 +4057,16 @@
       const db = dbInfo.db;
 
       const visited = new Set();
+      const backfillMap = new Map();
       let all = [];
 
       setProgress('擷取最近遊玩紀錄（New Record）...', 28);
       try {
-        all = all.concat(await fetchRecentPlays(detectedVer, visited));
+        const recents = await fetchRecentPlays(detectedVer, visited);
+        for (const r of recents) {
+          backfillMap.set(getSongKey(r.songName, r.genre, r.chartType, r.difficulty), r);
+        }
+        all = all.concat(recents);
       } catch (e) {
         console.warn('[B50 Private] recent plays failed:', e);
       }
@@ -3643,7 +4076,7 @@
         setProgress(`擷取 ${DIFF_TEXT[diff]} 成績 (${i + 1}/5)...`, 35 + i * 11);
         await sleep(FETCH_DELAY_MS);
         try {
-          all = all.concat(await fetchDifficultyScores(diff, url, detectedVer, visited));
+          all = all.concat(await fetchDifficultyScores(diff, url, detectedVer, visited, backfillMap));
         } catch (e) {
           console.warn(`[B50 Private] diff ${diff} failed:`, e);
           throw e;
@@ -3653,7 +4086,7 @@
       setProgress('補漏擷取 Rating 對象曲清單...', 92);
       await sleep(FETCH_DELAY_MS);
       try {
-        all = all.concat(await fetchRatingTargetFallback(detectedVer, visited));
+        all = all.concat(await fetchRatingTargetFallback(detectedVer, visited, backfillMap));
       } catch (e) {
         console.warn('[B50 Private] ratingTargetMusic failed:', e);
       }
@@ -3757,14 +4190,18 @@
             .map((t) => `<span class="tag-pill" style="--tag-color:${esc(t.color)}">${esc(t.name)}</span>`)
             .join('')}</div>`
         : '';
+    const pcEntry = state.mode !== 'friend' ? getPlayCountEntry(r) : null;
+    const pcTagHtml = pcEntry
+      ? `<span class="pc-mini-tag" title="已記錄遊玩次數（點擊睇詳情）">· ${pcEntry[0]}次</span>`
+      : '';
     const tipText = r.fcapUnknown
       ? '點擊睇譜面詳情（此曲僅從對象曲清單補漏擷取，未能讀取 AP/FC 狀態）'
-      : '點擊睇譜面詳情（物量 / 標籤 / 別名 / BPM）';
+      : '點擊睇譜面詳情（物量 / 標籤 / 別名 / BPM / 遊玩次數）';
     return `<div class="song-card ${showOutDim && !r.isTarget ? 'out' : ''}" role="button" tabindex="0" data-detail-key="${esc(recKey)}" style="--diff-color:${color}" title="${esc(tipText)}">
       ${renderCoverHtml(r, false)}
       <div class="card-main">
         <div class="card-top">
-          <span class="card-rank">#${displayIdx}${r.fcapUnknown ? ' ?' : ''}</span>
+          <span class="card-rank">#${displayIdx}${r.fcapUnknown ? ' ?' : ''}${pcTagHtml}</span>
           <div class="badges">
             ${ctBadge}
             <span class="badge badge-diff">${esc(DIFF_SHORT[r.difficulty])}</span>
@@ -4171,7 +4608,11 @@
 
     // Tab + Filter Toolbar
     const showFilters =
-      hasValidData && state.tab !== 'friends' && state.tab !== 'arcades' && state.tab !== 'stats';
+      hasValidData &&
+      state.tab !== 'friends' &&
+      state.tab !== 'arcades' &&
+      state.tab !== 'stats' &&
+      state.tab !== 'plays';
     parts.push(`<div class="toolbar">
       <div class="tabs">
         ${hasValidData ? `<button type="button" class="tab ${state.tab === 'b50' ? 'active' : ''}" data-tab="b50">B50 總覽</button>
@@ -4179,7 +4620,8 @@
         <button type="button" class="tab ${state.tab === 'old' ? 'active' : ''}" data-tab="old">舊曲 (${d.oldRecords.length})</button>
         <button type="button" class="tab ${state.tab === 'all' ? 'active' : ''}" data-tab="all">全部 (${d.newRecords.length + d.oldRecords.length})</button>
         <button type="button" class="tab ${state.tab === 'suggest' ? 'active' : ''}" data-tab="suggest">推分建議</button>
-        <button type="button" class="tab ${state.tab === 'stats' ? 'active' : ''}" data-tab="stats">📊 統計</button>` : ''}
+        <button type="button" class="tab ${state.tab === 'stats' ? 'active' : ''}" data-tab="stats">📊 統計</button>
+        <button type="button" class="tab ${state.tab === 'plays' ? 'active' : ''}" data-tab="plays">🎯 遊玩數</button>` : ''}
         <button type="button" class="tab ${state.tab === 'friends' ? 'active' : ''}" data-tab="friends">👥 好友 B50</button>
         <button type="button" class="tab ${state.tab === 'arcades' ? 'active' : ''}" data-tab="arcades">📍 機舖</button>
       </div>
@@ -4364,6 +4806,9 @@
         state.arcadesFetchedAt = null;
         state.arcadesError = '';
         state.userCoords = null;
+        state.playCounts = { byKey: {}, byIdx: {} };
+        state.pcAbort = true;
+        state.pcError = '';
         state.notice = '';
         state.error = '';
         closeDetailModal();
@@ -4661,6 +5106,253 @@
     if ($stLoad) $stLoad.onclick = () => ensureDxrMeta(false);
   }
 
+  function renderPlayCountListOnly(d) {
+    const $list = shadow.getElementById('pc-list-area');
+    if (!$list) return;
+    const allRecs = d && d.newRecords ? d.newRecords.concat(d.oldRecords) : [];
+    const b15Keys = new Set(
+      d && d.newRecords
+        ? d.newRecords.slice(0, d.newTopCount).map((r) => getSongKey(r.songName, r.genre, r.chartType, r.difficulty))
+        : []
+    );
+    const b35Keys = new Set(
+      d && d.oldRecords
+        ? d.oldRecords.slice(0, d.oldTopCount).map((r) => getSongKey(r.songName, r.genre, r.chartType, r.difficulty))
+        : []
+    );
+
+    const matched = [];
+    for (const r of allRecs) {
+      const entry = getPlayCountEntry(r);
+      if (!entry) continue;
+      const k = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+      if (state.pcScope === 'b50' && !b15Keys.has(k) && !b35Keys.has(k)) continue;
+      if (state.pcScope === 'new' && !b15Keys.has(k)) continue;
+      if (state.pcScope === 'old' && !b35Keys.has(k)) continue;
+      if (state.pcDiffFilter !== 'all' && String(r.difficulty) !== state.pcDiffFilter) continue;
+      matched.push({ ...r, pc: entry[0], lastPlayed: entry[1] || '', _key: k });
+    }
+
+    const q = state.pcSearch.trim().toLowerCase();
+    const filtered = q
+      ? matched.filter((r) => {
+          if (r.songName.toLowerCase().includes(q)) return true;
+          const aliases = state.dxrMeta?.aliasesBySong?.[normalizeSongName(r.songName)];
+          return Array.isArray(aliases) && aliases.some((a) => String(a).toLowerCase().includes(q));
+        })
+      : matched;
+
+    if (state.pcSort === 'asc') {
+      filtered.sort((a, b) => a.pc - b.pc || b.level - a.level || a.achievement - b.achievement);
+    } else if (state.pcSort === 'recent') {
+      filtered.sort((a, b) => b.lastPlayed.localeCompare(a.lastPlayed) || b.pc - a.pc);
+    } else {
+      filtered.sort((a, b) => b.pc - a.pc || b.achievement - a.achievement);
+    }
+
+    if (!filtered.length) {
+      $list.innerHTML = `<div class="empty" style="padding:26px 14px">
+        <h3>${matched.length ? '搜尋唔到符合條件嘅譜面' : '暫時未有遊玩次數資料'}</h3>
+        <p>${matched.length ? '試下改短搜尋字或者切回「全部已讀」。' : '撳上面「⚡ 抓 B50」（約 15–20 秒）或者「🔥 抓 13+」，就會即時喺本地統計邊首歌玩得最多同最少！'}</p>
+      </div>`;
+      return;
+    }
+
+    const maxPc = filtered.reduce((m, r) => (r.pc > m ? r.pc : m), 1);
+    const totalPlays = filtered.reduce((s, r) => s + r.pc, 0);
+    const avgPlays = totalPlays / filtered.length;
+    const shown = filtered.slice(0, 150);
+
+    const cardsHtml = shown
+      .map((r, i) => {
+        displayedRecordsMap.set(r._key, r);
+        const color = DIFF_COLORS[r.difficulty] || '#a855f7';
+        const tier = getPlayCountTier(r.pc);
+        const pct = maxPc > 0 ? Math.max(4, Math.min(100, (r.pc / maxPc) * 100)) : 0;
+        const ctBadge = `<span class="badge ${r.chartType === ChartType.DX ? 'badge-dx' : 'badge-std'}">${esc(getChartTypeName(r.chartType))}</span>`;
+        const fcapBadge = r.fcap
+          ? `<span class="badge ${r.fcap.includes('AP') ? 'badge-ap' : 'badge-fc'}">${esc(r.fcap)}</span>`
+          : '';
+        return `<div class="pc-card" role="button" tabindex="0" data-detail-key="${esc(r._key)}" style="--diff-color:${color}" title="點擊睇譜面詳情（${esc(r.songName)}）">
+          <div class="pc-rank">#${i + 1}</div>
+          ${renderCoverHtml(r, true)}
+          <div class="pc-main">
+            <div class="pc-title">${esc(r.songName)}</div>
+            <div class="pc-sub" style="display:flex;align-items:center;gap:4px;flex-wrap:wrap">
+              ${ctBadge}
+              <span style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</span>
+              <span>${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</span>
+              <span>· ${r.achievement.toFixed(2)}%</span>
+              ${fcapBadge}
+            </div>
+            <div class="pc-sub">${r.lastPlayed ? `最後：${esc(r.lastPlayed)}` : '未有最後遊玩時間'}</div>
+            <div class="pc-bar-track"><div class="pc-bar-fill" style="width:${pct.toFixed(1)}%;background:${tier.bg}"></div></div>
+          </div>
+          <div class="pc-pill" style="background:${tier.bg};color:${tier.fg}">${r.pc}<small>次</small></div>
+        </div>`;
+      })
+      .join('');
+
+    const capNote =
+      filtered.length > 150
+        ? `<div class="meta" style="text-align:center;margin-top:10px">為保持流暢只顯示前 150 張（目前共 ${filtered.length} 張），可使用篩選／搜尋收窄範圍。</div>`
+        : '';
+    $list.innerHTML =
+      `<div class="meta" style="margin-bottom:8px">目前顯示 <b>${filtered.length}</b> 張譜面 · 小計 <b>${totalPlays}</b> 次 · 平均 <b>${avgPlays.toFixed(1)}</b> 次／張 · 最高 <b>${maxPc}</b> 次</div>` +
+      `<div class="pc-list">${cardsHtml}</div>` +
+      capNote;
+  }
+
+  function renderPlayCountsTab($res, d) {
+    if (state.mode === 'friend') {
+      $res.innerHTML = `<div class="empty" style="padding:28px 14px">
+        <h3>好友模式唔支援讀取遊玩次數</h3>
+        <p>maimai DX NET 只容許你睇自己帳號每首歌嘅 PLAY COUNT。</p>
+        <button type="button" class="btn btn-primary" id="btn-pc-back-self">← 返回自己 B50</button>
+      </div>`;
+      const b = shadow.getElementById('btn-pc-back-self');
+      if (b) {
+        b.onclick = () => {
+          state.mode = 'self';
+          state.tab = 'plays';
+          render();
+        };
+      }
+      return;
+    }
+
+    const allRecs = d && d.newRecords ? d.newRecords.concat(d.oldRecords) : [];
+    const totalWithIdx = allRecs.filter((r) => Boolean(r.idx)).length;
+    const b50Queue = buildPlayCountQueue('b50');
+    const b50ForceQueue = buildPlayCountQueue('b50_force');
+    const highQueue = buildPlayCountQueue('13plus');
+    const allQueue = buildPlayCountQueue('all');
+
+    let matchedCount = 0;
+    let totalPlays = 0;
+    let maxPc = 0;
+    for (const r of allRecs) {
+      const e = getPlayCountEntry(r);
+      if (!e) continue;
+      matchedCount++;
+      totalPlays += e[0];
+      if (e[0] > maxPc) maxPc = e[0];
+    }
+    const avgPc = matchedCount ? (totalPlays / matchedCount).toFixed(1) : '0.0';
+
+    const noIdxAlert =
+      !totalWithIdx && allRecs.length
+        ? `<div class="alert alert-warn" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+            <span>你嘅本地快取係舊版格式（未包含歌曲 ID），需要重新擷取一次成績先可以讀取每首歌嘅遊玩次數。</span>
+            <button type="button" class="btn btn-primary" id="btn-pc-refetch-scores" ${state.loading ? 'disabled' : ''}>↻ 重新擷取成績</button>
+          </div>`
+        : '';
+
+    const progHtml = state.pcScanning
+      ? `<div class="progress-box">
+          <div class="progress-top">
+            <span id="pc-prog-label">${esc(state.pcProgressText || '準備中...')}</span>
+            <span id="pc-prog-pct">${Math.round(state.pcProgressPct)}%</span>
+          </div>
+          <div class="progress-track"><div class="progress-fill" id="pc-prog-fill" style="width:${state.pcProgressPct}%"></div></div>
+        </div>`
+      : '';
+
+    $res.innerHTML = `
+      <div class="section-head">
+        <span class="section-title">🎯 歌曲遊玩次數排行（最多／最少）</span>
+        <span class="meta">已快取 ${Object.keys(state.playCounts.byIdx || {}).length} 首曲頁</span>
+      </div>
+      <div class="stats-grid">
+        <div class="stat-card highlight">
+          <div class="stat-label">已讀總遊玩次數</div>
+          <div class="stat-val">${totalPlays}</div>
+          <div class="stat-sub">單譜平均 ${avgPc} 次</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">已收錄譜面</div>
+          <div class="stat-val">${matchedCount}</div>
+          <div class="stat-sub">共 ${allRecs.length} 張已玩</div>
+        </div>
+        <div class="stat-card">
+          <div class="stat-label">單譜最高</div>
+          <div class="stat-val">${maxPc}</div>
+          <div class="stat-sub">一次掃描包齊 BAS–Re:M</div>
+        </div>
+      </div>
+      ${noIdxAlert}
+      ${state.pcError ? `<div class="alert alert-err">⚠️ ${esc(state.pcError)}</div>` : ''}
+      ${progHtml}
+      <div class="pc-scan-bar">
+        ${state.pcScanning
+          ? `<button type="button" class="btn btn-danger" id="btn-pc-stop">⏹ 暫停並儲存進度</button>`
+          : `<button type="button" class="btn btn-primary" id="btn-pc-scan-b50" ${!totalWithIdx || !b50Queue.length ? 'disabled' : ''}>⚡ 抓 B50${b50Queue.length ? ` (${b50Queue.length} 首)` : ' (已齊)'}</button>
+             <button type="button" class="btn" id="btn-pc-scan-13" ${!totalWithIdx || !highQueue.length ? 'disabled' : ''}>🔥 抓 13+${highQueue.length ? ` (${highQueue.length} 首)` : ' (已齊)'}</button>
+             <button type="button" class="btn" id="btn-pc-scan-all" ${!totalWithIdx || !allQueue.length ? 'disabled' : ''}>📚 續掃全部${allQueue.length ? ` (${allQueue.length} 首)` : ' (已齊)'}</button>
+             ${b50ForceQueue.length && !b50Queue.length ? `<button type="button" class="btn" id="btn-pc-rescan-b50">↻ 重抓 B50</button>` : ''}`}
+      </div>
+      <div class="meta" style="margin-bottom:8px">為免短時間過多請求影響帳號安全，每次自動限速約 3–4 首／秒，每 10 首自動儲存；可隨時撳「暫停」下次繼續。</div>
+      <div class="toolbar" style="margin-top:4px">
+        <div class="filters">
+          <input type="text" id="inp-pc-search" placeholder="搜尋歌名/別名..." value="${esc(state.pcSearch)}" style="width:150px" />
+          <select id="sel-pc-sort">
+            <option value="desc" ${state.pcSort === 'desc' ? 'selected' : ''}>玩得最多 ↓</option>
+            <option value="asc" ${state.pcSort === 'asc' ? 'selected' : ''}>玩得最少 ↑</option>
+            <option value="recent" ${state.pcSort === 'recent' ? 'selected' : ''}>最後遊玩 ↓</option>
+          </select>
+          <select id="sel-pc-scope">
+            <option value="all" ${state.pcScope === 'all' ? 'selected' : ''}>全部已讀</option>
+            <option value="b50" ${state.pcScope === 'b50' ? 'selected' : ''}>只睇 B50</option>
+            <option value="new" ${state.pcScope === 'new' ? 'selected' : ''}>只睇 B15</option>
+            <option value="old" ${state.pcScope === 'old' ? 'selected' : ''}>只睇 B35</option>
+          </select>
+          <select id="sel-pc-diff">
+            <option value="all" ${state.pcDiffFilter === 'all' ? 'selected' : ''}>全部難度</option>
+            ${[0, 1, 2, 3, 4].map((df) => `<option value="${df}" ${state.pcDiffFilter === String(df) ? 'selected' : ''}>${DIFF_TEXT[df]}</option>`).join('')}
+          </select>
+        </div>
+      </div>
+      <div id="pc-list-area"></div>
+    `;
+
+    renderPlayCountListOnly(d);
+
+    const refBtn = shadow.getElementById('btn-pc-refetch-scores');
+    if (refBtn) refBtn.onclick = () => runFullFetch();
+    const stopBtn = shadow.getElementById('btn-pc-stop');
+    if (stopBtn) stopBtn.onclick = () => { state.pcAbort = true; stopBtn.disabled = true; stopBtn.textContent = '暫停中...'; };
+    const b50Btn = shadow.getElementById('btn-pc-scan-b50');
+    if (b50Btn) b50Btn.onclick = () => runPlayCountScan('b50');
+    const b50ReBtn = shadow.getElementById('btn-pc-rescan-b50');
+    if (b50ReBtn) b50ReBtn.onclick = () => runPlayCountScan('b50_force');
+    const hBtn = shadow.getElementById('btn-pc-scan-13');
+    if (hBtn) hBtn.onclick = () => runPlayCountScan('13plus');
+    const aBtn = shadow.getElementById('btn-pc-scan-all');
+    if (aBtn) aBtn.onclick = () => runPlayCountScan('all');
+
+    const $ps = shadow.getElementById('sel-pc-sort');
+    if ($ps) $ps.onchange = (e) => { state.pcSort = e.target.value; renderPlayCountListOnly(d); };
+    const $psc = shadow.getElementById('sel-pc-scope');
+    if ($psc) $psc.onchange = (e) => { state.pcScope = e.target.value; renderPlayCountListOnly(d); };
+    const $pd = shadow.getElementById('sel-pc-diff');
+    if ($pd) $pd.onchange = (e) => { state.pcDiffFilter = e.target.value; renderPlayCountListOnly(d); };
+    const $pi = shadow.getElementById('inp-pc-search');
+    if ($pi) {
+      let composing = false;
+      $pi.addEventListener('compositionstart', () => { composing = true; });
+      $pi.addEventListener('compositionend', (e) => {
+        composing = false;
+        state.pcSearch = e.target.value;
+        renderPlayCountListOnly(d);
+      });
+      $pi.addEventListener('input', (e) => {
+        if (composing) return;
+        state.pcSearch = e.target.value;
+        renderPlayCountListOnly(d);
+      });
+    }
+  }
+
   function renderArcadeListOnly() {
     const $list = shadow.getElementById('arcade-list-area');
     if (!$list) return;
@@ -4678,14 +5370,16 @@
 
     const q = state.arcadeSearch.trim().toLowerCase();
     const country = state.arcadeCountry;
-    let filtered = state.arcadesList.filter((v) => {
-      if (country !== 'ALL' && v.c !== country) return false;
-      if (q) {
-        const hay = `${v.n} ${v.r} ${v.a}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
+    let filtered = state.arcadesList
+      .map((v) => ({ ...v, _loc: localizeArcadeVenue(v) }))
+      .filter((v) => {
+        if (country !== 'ALL' && v.c !== country) return false;
+        if (q) {
+          const hay = `${v._loc.displayName} ${v._loc.displayAddr} ${v._loc.displayRegion} ${v.n} ${v.r} ${v.a}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
 
     if (state.userCoords) {
       const { lat, lng } = state.userCoords;
@@ -4698,16 +5392,17 @@
       }));
       filtered.sort((a, b) => a._dist - b._dist || (b.m || 0) - (a.m || 0));
     } else {
-      filtered = filtered.slice().sort((a, b) => (b.m || 0) - (a.m || 0) || a.n.localeCompare(b.n));
+      filtered = filtered.slice().sort((a, b) => (b.m || 0) - (a.m || 0) || a._loc.displayName.localeCompare(b._loc.displayName));
     }
 
     const totalMachines = filtered.reduce((acc, v) => acc + (v.m || 0), 0);
     const shown = filtered.slice(0, 100);
     const cardsHtml = shown
       .map((v) => {
+        const loc = v._loc;
         const hasCoords = typeof v.la === 'number' && typeof v.lo === 'number';
         const appleUrl = hasCoords
-          ? `https://maps.apple.com/?q=${encodeURIComponent(v.n)}&ll=${v.la},${v.lo}`
+          ? `https://maps.apple.com/?q=${encodeURIComponent(loc.displayName)}&ll=${v.la},${v.lo}`
           : `https://maps.apple.com/?q=${encodeURIComponent(`${v.n} ${v.a}`)}`;
         const googleUrl = hasCoords
           ? `https://www.google.com/maps/search/?api=1&query=${v.la},${v.lo}`
@@ -4717,15 +5412,16 @@
             ? `<span class="badge badge-dist">${v._dist < 1 ? `${Math.round(v._dist * 1000)} m` : `${v._dist.toFixed(1)} km`}</span>`
             : '';
         return `<div class="arcade-card">
-          <div class="arcade-name">${esc(v.n)}</div>
+          <div class="arcade-name">${esc(loc.displayName)}</div>
+          ${loc.subEnName ? `<div class="arcade-en">${esc(loc.subEnName)}</div>` : ''}
           <div class="arcade-badges">
             ${v.m ? `<span class="badge badge-cnt">${v.m} 台</span>` : ''}
             ${distBadge}
             ${v.rg ? `<span class="badge badge-reg">${esc(v.rg)}</span>` : ''}
-            ${v.r ? `<span class="badge" style="background:#0f172a;color:#cbd5e1;border:1px solid #334155">${esc(v.r)}</span>` : ''}
+            ${loc.displayRegion ? `<span class="badge" style="background:#0f172a;color:#cbd5e1;border:1px solid #334155">${esc(loc.displayRegion)}</span>` : ''}
             ${country === 'ALL' ? `<span class="badge" style="background:#0f172a;color:#94a3b8;border:1px solid #334155">${esc(v.c)}</span>` : ''}
           </div>
-          ${v.a ? `<div class="arcade-addr">${esc(v.a)}</div>` : ''}
+          ${loc.displayAddr ? `<div class="arcade-addr">${esc(loc.displayAddr)}</div>` : ''}
           <div class="arcade-links">
             <a class="arcade-link" href="${esc(appleUrl)}" target="_blank" rel="noopener noreferrer">Apple Maps ↗</a>
             <a class="arcade-link" href="${esc(googleUrl)}" target="_blank" rel="noopener noreferrer">Google Maps ↗</a>
@@ -4735,7 +5431,12 @@
       })
       .join('');
 
-    const summary = `<div class="meta" style="margin-bottom:8px">找到 <b>${filtered.length}</b> 間機舖${totalMachines ? ` · 共約 <b>${totalMachines}</b> 台` : ''}${state.arcadesFetchedAt ? ` · 快取時間：${esc(formatTime(state.arcadesFetchedAt))}` : ''}${state.userCoords ? ' · 已按 GPS 距離排序' : ' · 預設按機台數排序'}</div>`;
+    const sortNote = state.userCoords
+      ? state.userCoords.label && state.userCoords.label !== '目前位置'
+        ? ` · 已按距離「${esc(state.userCoords.label)}」排序`
+        : ' · 已按 GPS 距離排序'
+      : ' · 預設按機台數排序';
+    const summary = `<div class="meta" style="margin-bottom:8px">找到 <b>${filtered.length}</b> 間機舖${totalMachines ? ` · 共約 <b>${totalMachines}</b> 台` : ''}${state.arcadesFetchedAt ? ` · 快取時間：${esc(formatTime(state.arcadesFetchedAt))}` : ''}${sortNote}</div>`;
     const capNote =
       filtered.length > 100
         ? `<div class="meta" style="text-align:center;margin-top:10px">為保持流暢只顯示前 100 間（目前共 ${filtered.length} 間），請輸入地區/店名縮小範圍。</div>`
@@ -4765,11 +5466,22 @@
       ])
       .join('');
 
+    const hkRefSelect =
+      state.arcadeCountry === 'HK'
+        ? `<select id="sel-hk-ref" title="Safari 室內或 Mac 定位唔到時，可直接揀出發地區計距離">
+            <option value="">選擇香港地區計距離...</option>
+            ${HK_REF_POINTS.map(
+              ([label], i) =>
+                `<option value="${i}" ${state.userCoords?.label === label ? 'selected' : ''}>由 ${esc(label)} 出發</option>`
+            ).join('')}
+          </select>`
+        : '';
+
     $res.innerHTML = `
       <div class="section-head">
-        <span class="section-title">📍 附近 maimai DX 機舖（資料來源：DXRating v1）</span>
+        <span class="section-title">📍 附近 maimai DX 機舖（香港中文 / 日本日文）</span>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button type="button" class="btn btn-primary" id="btn-arcade-gps" ${state.gpsLoading ? 'disabled' : ''}>${state.gpsLoading ? '定位中...' : state.userCoords ? '📍 重新定位' : '📍 按距離排序'}</button>
+          <button type="button" class="btn btn-primary" id="btn-arcade-gps" ${state.gpsLoading ? 'disabled' : ''}>${state.gpsLoading ? '定位中...' : state.userCoords?.label === '目前位置' ? '📍 重新定位' : '📍 GPS 定位排序'}</button>
           <button type="button" class="btn" id="btn-arcade-refresh" ${state.arcadesLoading ? 'disabled' : ''}>${state.arcadesLoading ? '載入中...' : '↻ 更新機舖'}</button>
         </div>
       </div>
@@ -4777,7 +5489,8 @@
       <div class="toolbar" style="margin-top:8px">
         <div class="filters">
           <select id="sel-arcade-country">${opts}</select>
-          <input type="text" id="inp-arcade-search" placeholder="搜尋店名 / 地區 / 地址..." value="${esc(state.arcadeSearch)}" style="width:210px" />
+          ${hkRefSelect}
+          <input type="text" id="inp-arcade-search" placeholder="搜尋中文/英文店名或地址..." value="${esc(state.arcadeSearch)}" style="width:210px" />
         </div>
       </div>
       <div id="arcade-list-area"></div>
@@ -4790,8 +5503,25 @@
     shadow.getElementById('sel-arcade-country').onchange = (e) => {
       state.arcadeCountry = e.target.value;
       savePrefs({ arcadeCountry: state.arcadeCountry });
-      renderArcadeListOnly();
+      renderArcadesTab($res);
     };
+    const $hkRef = shadow.getElementById('sel-hk-ref');
+    if ($hkRef) {
+      $hkRef.onchange = (e) => {
+        const val = e.target.value;
+        if (val === '') {
+          if (state.userCoords?.label !== '目前位置') state.userCoords = null;
+        } else {
+          const pt = HK_REF_POINTS[parseInt(val, 10)];
+          if (pt) {
+            state.userCoords = { lat: pt[1], lng: pt[2], label: pt[0] };
+            state.arcadesError = '';
+            showToast(`已按距離「${pt[0]}」排序`);
+          }
+        }
+        renderArcadeListOnly();
+      };
+    }
     const $as = shadow.getElementById('inp-arcade-search');
     if ($as) {
       let composing = false;
@@ -4816,6 +5546,12 @@
 
     if (state.tab === 'arcades') {
       renderArcadesTab($res);
+      return;
+    }
+
+    if (state.tab === 'plays') {
+      const d = state.mode === 'friend' && Boolean(state.selectedFriend) ? state.friendRatingData : state.ratingData;
+      renderPlayCountsTab($res, d);
       return;
     }
 
