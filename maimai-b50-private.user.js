@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         maimai DX B50 直觀檢視器 (Private)
 // @namespace    local.maimai.b50.private
-// @version      1.8.0
-// @description  maimai DX B50/好友 B50、正方形格仔大選單、定數、DXRating 標籤/別名、名牌板統計、定數完成表＋一鍵匯出 B50/等級 PNG 總結圖、未玩過推分新歌推薦、遊玩次數排行、香港中文機舖地圖。
+// @version      1.9.0
+// @description  maimai DX B50/好友 B50、單層動畫 3×3 正方形大選單＋滑動分段切換、推分已玩/全部/未玩切換、定數完成表＋匯出 B50/等級 PNG、遊玩次數排行、香港中文機舖地圖。
 // @match        https://maimaidx.jp/maimai-mobile/*
 // @match        https://maimaidx-eng.com/maimai-mobile/*
 // @grant        none
@@ -2882,18 +2882,82 @@
     }
     .nav-current { display: inline-flex; align-items: center; gap: 5px; font-weight: 700; color: #cbd5e1; min-width: 0; }
     .nav-current b { color: #f8fafc; }
-    .nav-toggle-btn {
-      padding: 4px 10px;
-      border-radius: 999px;
-      font-size: 11.5px;
-      font-weight: 700;
-      border: 1px solid rgba(148, 163, 184, 0.28);
-      background: #1e293b;
-      color: #cbd5e1;
+    .page-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 13px;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    .page-back-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 7px 12px;
+      border-radius: 10px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.14);
+      color: #7dd3fc;
+      font-size: 13px;
+      font-weight: 800;
       cursor: pointer;
       flex-shrink: 0;
+      transition: transform 0.12s ease, background 0.15s ease;
     }
-    .nav-toggle-btn:hover { border-color: #38bdf8; color: #f8fafc; }
+    .page-back-btn:hover { background: rgba(56, 189, 248, 0.24); }
+    .page-back-btn:active { transform: scale(0.95); }
+    .page-bar-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 14.5px;
+      font-weight: 900;
+      color: #f8fafc;
+      min-width: 0;
+    }
+    .page-bar-ico {
+      width: 26px;
+      height: 26px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+      background: var(--tab-bg, rgba(56, 189, 248, 0.14));
+      font-size: 14px;
+      flex-shrink: 0;
+    }
+    .page-bar-sub { font-size: 11px; font-weight: 700; color: #94a3b8; white-space: nowrap; flex-shrink: 0; }
+    @keyframes maiTilePop {
+      from { opacity: 0; transform: translateY(10px) scale(0.92); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    @keyframes maiSlideInRight {
+      from { opacity: 0; transform: translateX(24px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    @keyframes maiSlideInLeft {
+      from { opacity: 0; transform: translateX(-20px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    @keyframes maiFadeSlideUp {
+      from { opacity: 0; transform: translateY(10px); }
+      to { opacity: 1; transform: translateY(0); }
+    }
+    .mai-anim-right { animation: maiSlideInRight 0.26s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .mai-anim-left { animation: maiSlideInLeft 0.24s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .mai-anim-up { animation: maiFadeSlideUp 0.24s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .mai-anim-pop { animation: maiTilePop 0.24s cubic-bezier(0.22, 1, 0.36, 1) both; }
+    .tile-stagger {
+      animation: maiTilePop 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+      animation-delay: calc(var(--i, 0) * 26ms);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .mai-anim-right, .mai-anim-left, .mai-anim-up, .mai-anim-pop, .tile-stagger { animation: none !important; }
+      .seg-indicator { transition: none !important; }
+    }
     .tabs {
       display: grid;
       grid-template-columns: repeat(9, minmax(0, 1fr));
@@ -3218,51 +3282,59 @@
     .tag-detail-item { background: #1e293b; border-radius: 9px; padding: 7px 10px; border-left: 3px solid var(--tag-color, #7dd3fc); margin-top: 6px; font-size: 12px; }
     .tag-del { color: #64748b; text-decoration: line-through; }
     .alias-chip { display: inline-block; padding: 2px 7px; border-radius: 999px; background: #1e293b; border: 1px solid #334155; color: #cbd5e1; font-size: 11px; margin: 2px 3px 2px 0; }
-    .subtabs {
+    .seg-track {
+      position: relative;
       display: grid;
-      grid-template-columns: repeat(5, minmax(0, 1fr));
-      max-width: 680px;
-      gap: 8px;
+      grid-template-columns: repeat(var(--seg-count, 3), minmax(0, 1fr));
+      background: rgba(15, 23, 42, 0.92);
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      border-radius: 14px;
+      padding: 4px;
       margin-bottom: 12px;
+      overflow: hidden;
     }
-    .subtab {
+    .stats-seg { max-width: 560px; }
+    .sug-seg { max-width: 480px; }
+    .seg-indicator {
+      position: absolute;
+      top: 4px;
+      bottom: 4px;
+      left: 4px;
+      width: calc((100% - 8px) / var(--seg-count, 3));
+      border-radius: 10px;
+      background: var(--seg-active-bg, linear-gradient(135deg, rgba(56, 189, 248, 0.28), rgba(168, 85, 247, 0.26)));
+      border: 1px solid var(--seg-active-border, rgba(56, 189, 248, 0.65));
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+      transform: translateX(calc(var(--seg-idx, 0) * 100%));
+      transition: transform 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+      pointer-events: none;
+    }
+    .seg-btn {
+      position: relative;
+      z-index: 1;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      gap: 4px;
-      aspect-ratio: 1 / 0.82;
-      padding: 8px 6px;
-      border-radius: 13px;
-      border: 1.5px solid rgba(148, 163, 184, 0.22);
-      background: linear-gradient(155deg, rgba(30, 41, 59, 0.96), rgba(15, 23, 42, 0.96));
-      color: #cbd5e1;
-      text-align: center;
+      gap: 2px;
+      padding: 7px 4px;
+      border: none;
+      background: transparent;
+      color: #94a3b8;
+      font-size: 12px;
+      font-weight: 800;
       cursor: pointer;
-      transition: transform 0.12s, border-color 0.15s, box-shadow 0.15s, background 0.15s;
-    }
-    .subtab:hover { border-color: var(--tab-accent, #38bdf8); transform: translateY(-1px); }
-    .subtab:active { transform: scale(0.96); }
-    .subtab:focus-visible { outline: 2px solid var(--tab-accent, #38bdf8); outline-offset: 2px; }
-    .subtab.active {
-      background: linear-gradient(155deg, var(--tab-bg-active, rgba(56, 189, 248, 0.22)), rgba(15, 23, 42, 0.96));
-      color: #f8fafc;
-      border-color: var(--tab-accent, #38bdf8);
-      box-shadow: 0 0 0 1px var(--tab-accent, #38bdf8), 0 6px 16px rgba(0, 0, 0, 0.35);
-    }
-    .subtab-ico {
-      width: 32px;
-      height: 32px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
       border-radius: 10px;
-      background: var(--tab-bg, rgba(56, 189, 248, 0.14));
-      font-size: 17px;
-      line-height: 1;
+      transition: color 0.18s ease, transform 0.12s ease;
     }
-    .subtab-lbl { font-size: 12px; font-weight: 800; line-height: 1.15; color: #f1f5f9; white-space: nowrap; }
-    .subtab-sub { font-size: 10px; font-weight: 600; color: #94a3b8; line-height: 1.1; white-space: nowrap; }
+    .seg-btn:hover { color: #e2e8f0; }
+    .seg-btn:active { transform: scale(0.94); }
+    .seg-btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: -2px; }
+    .seg-btn.active { color: #f8fafc; }
+    .seg-btn.row-btn { flex-direction: row; gap: 5px; padding: 9px 8px; }
+    .seg-ico { font-size: 15px; line-height: 1; }
+    .seg-lbl { font-size: 11px; line-height: 1.15; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    .seg-btn.row-btn .seg-lbl { font-size: 12.5px; }
     .bar-row { margin-bottom: 9px; }
     .bar-top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; font-variant-numeric: tabular-nums; }
     .bar-track { height: 9px; border-radius: 999px; background: #0f172a; border: 1px solid rgba(148,163,184,0.14); overflow: hidden; }
@@ -3523,11 +3595,8 @@
       .tab-ico { width: 28px; height: 28px; font-size: 15px; border-radius: 8px; }
       .tab-lbl { font-size: 10.5px; }
       .tab-sub { display: none; }
-      .subtabs { grid-template-columns: repeat(5, minmax(0, 1fr)); max-width: none; gap: 6px; }
-      .subtab { aspect-ratio: auto; min-height: 52px; padding: 5px 4px; gap: 2px; border-radius: 11px; }
-      .subtab-ico { font-size: 16px; }
-      .subtab-lbl { font-size: 11px; }
-      .subtab-sub { display: none; }
+      .seg-btn { padding: 5px 3px; }
+      .seg-btn.row-btn { padding: 7px 4px; }
       .cards-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
       .arcades-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
       .song-card { padding: 6px 8px; gap: 8px; }
@@ -3535,22 +3604,31 @@
       .card-rt { font-size: 15px; }
       .plate-card table th, .plate-card table td { padding: 4px 5px; font-size: 11px; }
     }
-    @media (max-width: 640px) and (orientation: portrait) {
-      /* 直屏：防 iOS 自動放大 (16px inputs) + 3×3 正方形大格仔選單 + 大字高可讀卡片與堆疊表格 */
-      select, input[type="text"], textarea { font-size: 16px; padding: 7px 10px; }
-      .nav-head { padding: 0 2px; }
-      .nav-toggle-btn { padding: 5px 11px; font-size: 12.5px; }
-      .tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 9px; }
+    @media (max-width: 640px) and (min-height: 541px) {
+      /* 窄視窗（iPhone 直屏及 iPad Stage Manager 豎框）：一次只顯示「3×3 主選單」或「單頁內容＋‹ 主選單」 */
+      .body.screen-menu .filters,
+      .body.screen-menu #results-area,
+      .body.screen-menu .export-row,
+      .body.screen-menu .drawer,
+      .body.screen-menu .page-bar { display: none; }
+      .body.screen-page .nav-head,
+      .body.screen-page .tabs { display: none; }
+      .body.screen-page .page-bar { display: flex; }
+      .tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
       .tabs.two-up { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: 280px; }
       .tab { aspect-ratio: 1 / 1; padding: 10px 6px; gap: 6px; border-radius: 16px; }
       .tab-ico { width: 44px; height: 44px; font-size: 24px; border-radius: 13px; }
       .tab-lbl { font-size: 13.5px; }
       .tab-sub { font-size: 11px; }
-      .subtabs { grid-template-columns: repeat(3, minmax(0, 1fr)); max-width: none; gap: 8px; }
-      .subtab { aspect-ratio: 1 / 0.92; padding: 8px 4px; gap: 4px; border-radius: 14px; }
-      .subtab-ico { width: 34px; height: 34px; font-size: 19px; border-radius: 10px; }
-      .subtab-lbl { font-size: 12.5px; }
-      .subtab-sub { font-size: 10px; }
+      .stats-seg { max-width: none; }
+      .sug-seg { max-width: none; }
+      .seg-btn.row-btn { padding: 9px 4px; gap: 4px; }
+      .seg-btn.row-btn .seg-lbl { font-size: 12.5px; }
+    }
+    @media (max-width: 640px) and (orientation: portrait) {
+      /* 直屏：防 iOS 自動放大 (16px inputs) + 大字高可讀卡片與堆疊表格 */
+      select, input[type="text"], textarea { font-size: 16px; padding: 7px 10px; }
+      .nav-head { padding: 0 2px; }
       .filters { width: 100%; }
       #inp-search, #inp-arcade-search, #inp-pc-search { flex: 1 1 140px; width: auto !important; min-width: 120px; }
       .filters .btn { padding: 8px 11px; font-size: 13px; }
@@ -3738,8 +3816,12 @@
     posterTitle: '',
     posterGenerating: false,
     unplayedSort: 'easiest', // easiest | potential
-    // v1.8.0 正方形格仔導航列收合狀態
-    navCollapsed: Boolean(savedPrefs.navCollapsed),
+    // v1.9.0 單層主選單切換（窄螢幕 / 直屏）與滑動動畫狀態
+    navScreen: 'menu', // menu | page
+    navAnim: '', // '' | 'menu-in' | 'page-in' | 'pop'
+    suggestMode: savedPrefs.suggestMode || 'both', // played | both | unplayed
+    prevStatsSubIdx: 0,
+    prevSuggestModeIdx: 1,
   };
 
   // 只從本地讀快取（唔會發網絡請求）
@@ -5686,6 +5768,8 @@
     state.mode = 'friend';
     state.selectedFriend = friend;
     state.tab = 'b50';
+    state.navScreen = 'page';
+    state.navAnim = 'page-in';
     state.error = '';
     state.notice = '';
 
@@ -6378,6 +6462,8 @@
       if (goFrBtn) {
         goFrBtn.onclick = () => {
           state.tab = 'friends';
+          state.navScreen = 'page';
+          state.navAnim = 'page-in';
           renderBody();
           loadFavoriteFriendsList(false);
         };
@@ -6386,6 +6472,8 @@
       if (goArcBtn) {
         goArcBtn.onclick = () => {
           state.tab = 'arcades';
+          state.navScreen = 'page';
+          state.navAnim = 'page-in';
           renderBody();
           ensureArcades(false);
         };
@@ -6457,24 +6545,37 @@
           { id: 'arcades', icon: '📍', label: '機舖', sub: '地圖導航', accent: '#f87171', bg: 'rgba(248, 113, 113, 0.14)', bgActive: 'rgba(248, 113, 113, 0.24)' },
         ];
     const activeNav = navDefs.find((n) => n.id === state.tab) || navDefs[0];
-    const showNavGrid = !hasValidData || !state.navCollapsed;
+    const inMenuMode = hasValidData && state.navScreen === 'menu';
+    const animClassMenu = state.navAnim === 'menu-in' ? 'mai-anim-left' : state.navAnim === 'pop' ? 'mai-anim-pop' : '';
+    const animClassPage = state.navAnim === 'page-in' ? 'mai-anim-right' : '';
+    $body.classList.toggle('screen-menu', inMenuMode);
+    $body.classList.toggle('screen-page', hasValidData && !inMenuMode);
+
     parts.push(`<div class="toolbar">
-      ${hasValidData ? `<div class="nav-head">
-        <span class="nav-current">${showNavGrid ? '功能選單' : `${activeNav.icon} 目前：<b>${esc(activeNav.label)}</b> <span class="meta">(${esc(activeNav.sub)})</span>`}</span>
-        <button type="button" class="nav-toggle-btn" id="btn-toggle-nav">${showNavGrid ? '▴ 收起格仔' : '⊞ 展開格仔'}</button>
+      ${hasValidData ? `<div class="nav-head ${animClassMenu}">
+        <span class="nav-current">功能選單</span>
+        <span class="meta">點選格仔進入該頁面</span>
+      </div>
+      <div class="page-bar ${animClassPage}">
+        <button type="button" class="page-back-btn" id="btn-nav-back">‹ 主選單</button>
+        <div class="page-bar-title">
+          <span class="page-bar-ico" style="--tab-bg:${activeNav.bg}" aria-hidden="true">${activeNav.icon}</span>
+          <span>${esc(activeNav.label)}</span>
+        </div>
+        <span class="page-bar-sub">${esc(activeNav.sub)}</span>
       </div>` : ''}
-      ${showNavGrid ? `<div class="tabs ${hasValidData ? '' : 'two-up'}">
+      <div class="tabs ${hasValidData ? '' : 'two-up'} ${animClassMenu}">
         ${navDefs
           .map(
-            (n) => `<button type="button" class="tab ${state.tab === n.id ? 'active' : ''}" data-tab="${n.id}" style="--tab-accent:${n.accent};--tab-bg:${n.bg};--tab-bg-active:${n.bgActive}">
+            (n, i) => `<button type="button" class="tab ${state.tab === n.id ? 'active' : ''}${state.navAnim === 'menu-in' ? ' tile-stagger' : ''}" data-tab="${n.id}" style="--i:${i};--tab-accent:${n.accent};--tab-bg:${n.bg};--tab-bg-active:${n.bgActive}">
               <span class="tab-ico" aria-hidden="true">${n.icon}</span>
               <span class="tab-lbl">${esc(n.label)}</span>
               <span class="tab-sub">${esc(n.sub)}</span>
             </button>`
           )
           .join('')}
-      </div>` : ''}
-      ${showFilters ? `<div class="filters">
+      </div>
+      ${showFilters ? `<div class="filters ${animClassPage}">
         <input type="text" id="inp-search" placeholder="搜尋歌名/別名..." value="${esc(state.search)}" style="width:146px" />
         <select id="sel-diff">
           <option value="all" ${state.diffFilter === 'all' ? 'selected' : ''}>全部難度</option>
@@ -6491,7 +6592,7 @@
     </div>`);
 
     // 獨立結果容器（搜尋輸入時只重繪呢一塊，保留 IME 組字同 drawer 展開狀態）
-    parts.push(`<div id="results-area"></div>`);
+    parts.push(`<div id="results-area" class="${animClassPage}"></div>`);
 
     if (hasValidData && state.tab !== 'friends' && state.tab !== 'arcades') {
       parts.push(`<div class="export-row">
@@ -6518,14 +6619,16 @@
     }
 
     $body.innerHTML = parts.join('');
+    state.navAnim = '';
     bindFriendBanner();
     renderResults();
 
-    const $toggleNav = shadow.getElementById('btn-toggle-nav');
-    if ($toggleNav) {
-      $toggleNav.onclick = () => {
-        state.navCollapsed = !state.navCollapsed;
-        savePrefs({ navCollapsed: state.navCollapsed });
+    const $navBack = shadow.getElementById('btn-nav-back');
+    if ($navBack) {
+      $navBack.onclick = () => {
+        state.navScreen = 'menu';
+        state.navAnim = 'menu-in';
+        if ($body.scrollTop) $body.scrollTop = 0;
         renderBody();
       };
     }
@@ -6533,6 +6636,9 @@
     $body.querySelectorAll('.tab').forEach((btn) => {
       btn.onclick = () => {
         state.tab = btn.dataset.tab;
+        state.navScreen = 'page';
+        state.navAnim = 'page-in';
+        if ($body.scrollTop) $body.scrollTop = 0;
         renderBody();
         if (state.tab === 'friends') {
           loadFavoriteFriendsList(false);
@@ -6716,6 +6822,8 @@
       backBtn.onclick = () => {
         state.mode = 'self';
         state.tab = 'b50';
+        state.navScreen = 'page';
+        state.navAnim = 'page-in';
         state.notice = '';
         state.error = '';
         render();
@@ -6727,24 +6835,36 @@
     }
   }
 
+  function animateSegIndicator(el, fromIdx, toIdx) {
+    if (!el || !el.style || typeof el.style.setProperty !== 'function' || fromIdx === toIdx) return;
+    el.style.transition = 'none';
+    el.style.setProperty('--seg-idx', String(fromIdx));
+    void el.offsetWidth;
+    el.style.transition = '';
+    el.style.setProperty('--seg-idx', String(toIdx));
+  }
+
   function renderStatsTab($res, d) {
     const allRecords = d.newRecords.concat(d.oldRecords);
     const subtabDefs = [
-      { id: 'plates', icon: '🏅', label: '名牌板', sub: '舞 / 真～廻', accent: '#fbbf24', bg: 'rgba(251, 191, 36, 0.14)', bgActive: 'rgba(251, 191, 36, 0.24)' },
-      { id: 'matrix', icon: '📊', label: '等級矩陣', sub: '累積達成', accent: '#38bdf8', bg: 'rgba(56, 189, 248, 0.14)', bgActive: 'rgba(56, 189, 248, 0.24)' },
-      { id: 'board', icon: '🧩', label: '定數完成表', sub: '封面 / 匯出圖', accent: '#f472b6', bg: 'rgba(244, 114, 182, 0.14)', bgActive: 'rgba(244, 114, 182, 0.24)' },
-      { id: 'dxstars', icon: '✦', label: 'DX 星星', sub: '✦1–✦7 統計', accent: '#c084fc', bg: 'rgba(192, 132, 252, 0.14)', bgActive: 'rgba(192, 132, 252, 0.24)' },
-      { id: 'tags', icon: '🏷️', label: '配置強弱', sub: '弱項分析', accent: '#34d399', bg: 'rgba(52, 211, 153, 0.14)', bgActive: 'rgba(52, 211, 153, 0.24)' },
+      { id: 'plates', icon: '🏅', label: '名牌' },
+      { id: 'matrix', icon: '📊', label: '矩陣' },
+      { id: 'board', icon: '🧩', label: '完成表' },
+      { id: 'dxstars', icon: '✦', label: 'DX星' },
+      { id: 'tags', icon: '🏷️', label: '配置' },
     ];
-    const subtabsHtml = `<div class="subtabs">${subtabDefs
-      .map(
-        (st) => `<button type="button" class="subtab ${state.statsSubTab === st.id ? 'active' : ''}" data-subtab="${st.id}" style="--tab-accent:${st.accent};--tab-bg:${st.bg};--tab-bg-active:${st.bgActive}">
-          <span class="subtab-ico" aria-hidden="true">${st.icon}</span>
-          <span class="subtab-lbl">${esc(st.label)}</span>
-          <span class="subtab-sub">${esc(st.sub)}</span>
-        </button>`
-      )
-      .join('')}</div>`;
+    const activeSubIdx = Math.max(0, subtabDefs.findIndex((s) => s.id === state.statsSubTab));
+    const subtabsHtml = `<div class="seg-track stats-seg" id="stats-seg" style="--seg-count:5;--seg-idx:${activeSubIdx};--seg-active-bg:linear-gradient(135deg,rgba(251,191,36,0.24),rgba(56,189,248,0.24));--seg-active-border:rgba(251,191,36,0.68)">
+      <div class="seg-indicator" id="stats-seg-ind"></div>
+      ${subtabDefs
+        .map(
+          (st) => `<button type="button" class="seg-btn ${state.statsSubTab === st.id ? 'active' : ''}" data-subtab="${st.id}" title="${esc(st.label)}">
+            <span class="seg-ico" aria-hidden="true">${st.icon}</span>
+            <span class="seg-lbl">${esc(st.label)}</span>
+          </button>`
+        )
+        .join('')}
+    </div>`;
 
     let contentHtml = '';
     if (state.statsSubTab === 'plates') {
@@ -7070,10 +7190,20 @@
       }
     }
 
-    $res.innerHTML = subtabsHtml + contentHtml;
-    $res.querySelectorAll('.subtab').forEach((btn) => {
+    $res.innerHTML = subtabsHtml + `<div class="mai-anim-up">${contentHtml}</div>`;
+    const subOrder = ['plates', 'matrix', 'board', 'dxstars', 'tags'];
+    const curSubIdx = Math.max(0, subOrder.indexOf(state.statsSubTab));
+    const $subInd = shadow.getElementById('stats-seg-ind');
+    if ($subInd && state.prevStatsSubIdx !== curSubIdx) {
+      animateSegIndicator($subInd, state.prevStatsSubIdx, curSubIdx);
+      state.prevStatsSubIdx = curSubIdx;
+    }
+    $res.querySelectorAll('[data-subtab]').forEach((btn) => {
       btn.onclick = () => {
-        state.statsSubTab = btn.dataset.subtab;
+        const next = btn.dataset.subtab;
+        if (next === state.statsSubTab) return;
+        state.prevStatsSubIdx = Math.max(0, subOrder.indexOf(state.statsSubTab));
+        state.statsSubTab = next;
         renderResults();
         if (state.statsSubTab === 'tags' && !state.dxrMeta) {
           ensureDxrMeta(false);
@@ -7212,6 +7342,8 @@
         b.onclick = () => {
           state.mode = 'self';
           state.tab = 'plays';
+          state.navScreen = 'page';
+          state.navAnim = 'page-in';
           render();
         };
       }
@@ -7676,63 +7808,118 @@
       const oldUnplayed = filterAndSortUnplayed(d.unplayedOldCandidates || []);
       const newFloor = typeof d.newFloor === 'number' ? d.newFloor : 0;
       const oldFloor = typeof d.oldFloor === 'number' ? d.oldFloor : 0;
+      const modeDefs = [
+        { id: 'played', icon: '🎯', label: `已玩 (${newSug.length + oldSug.length})` },
+        { id: 'both', icon: '✨', label: '一齊顯示' },
+        { id: 'unplayed', icon: '🆕', label: `未玩 (${newUnplayed.length + oldUnplayed.length})` },
+      ];
+      if (!modeDefs.some((m) => m.id === state.suggestMode)) state.suggestMode = 'both';
+      const sugIdx = modeDefs.findIndex((m) => m.id === state.suggestMode);
+      const showPlayed = state.suggestMode === 'played' || state.suggestMode === 'both';
+      const showUnplayed = state.suggestMode === 'unplayed' || state.suggestMode === 'both';
 
-      out.push(`<div class="section-head">
-        <span class="section-title">新曲 B15 推分建議（性價比前 25 首）</span>
-        <span class="section-sub">已玩歌曲 · 依「升分 ÷ 差距」排序</span>
+      out.push(`<div class="seg-track sug-seg" id="sug-seg" style="--seg-count:3;--seg-idx:${sugIdx};--seg-active-bg:linear-gradient(135deg,rgba(16,185,129,0.28),rgba(56,189,248,0.24));--seg-active-border:rgba(52,211,153,0.72)">
+        <div class="seg-indicator" id="sug-seg-ind"></div>
+        ${modeDefs
+          .map(
+            (m) => `<button type="button" class="seg-btn row-btn ${state.suggestMode === m.id ? 'active' : ''}" data-sug-mode="${m.id}">
+              <span class="seg-ico" aria-hidden="true">${m.icon}</span>
+              <span class="seg-lbl">${esc(m.label)}</span>
+            </button>`
+          )
+          .join('')}
       </div>`);
-      out.push(
-        state.viewMode === 'cards'
-          ? newSug.length
-            ? `<div class="cards-grid">${newSug.map((r, i) => renderSuggestCard(r, r.rankNo || i + 1)).join('')}</div>`
-            : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的已玩歌曲。</div>'
-          : renderTable(newSug, true)
-      );
-      out.push(`<div class="section-head" style="margin-top:16px">
-        <span class="section-title">舊曲 B35 推分建議（性價比前 25 首）</span>
-        <span class="section-sub">已玩歌曲 · 依「升分 ÷ 差距」排序</span>
-      </div>`);
-      out.push(
-        state.viewMode === 'cards'
-          ? oldSug.length
-            ? `<div class="cards-grid">${oldSug.map((r, i) => renderSuggestCard(r, r.rankNo || i + 1)).join('')}</div>`
-            : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的已玩歌曲。</div>'
-          : renderTable(oldSug, true)
-      );
 
-      out.push(`<div class="section-head" style="margin-top:20px;padding-top:14px;border-top:1px solid rgba(148,163,184,0.2)">
-        <div>
-          <span class="section-title">🆕 未玩過高潛力新曲（B15 推薦）</span>
-          <div class="section-sub">SSS+ 可高於目前 B15 門檻 ${newFloor} R（未滿 15 首則門檻 0）· 符合共 ${d.unplayedNewTotal || 0} 張${(d.unplayedNewTotal || 0) > 60 ? '（顯示前 60 張）' : ''}</div>
-        </div>
-        <select id="sel-unplayed-sort" aria-label="未玩曲排序">
-          <option value="easiest" ${state.unplayedSort === 'easiest' ? 'selected' : ''}>最易定數 ↑</option>
-          <option value="potential" ${state.unplayedSort === 'potential' ? 'selected' : ''}>最高潛力 ↓</option>
-        </select>
-      </div>`);
-      out.push(
-        state.viewMode === 'cards'
-          ? newUnplayed.length
-            ? `<div class="cards-grid">${newUnplayed.map((r, i) => renderUnplayedCard(r, i + 1)).join('')}</div>`
-            : '<div style="padding:16px;text-align:center;color:#94a3b8;font-size:12px;">暫無符合條件嘅未玩新曲（可能已玩齊或高定數曲目已被篩選）。</div>'
-          : renderUnplayedTable(newUnplayed)
-      );
+      if (showUnplayed) {
+        out.push(`<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin:-4px 0 10px">
+          <span class="meta">未玩門檻：B15 &gt; <b>${newFloor} R</b> · B35 &gt; <b>${oldFloor} R</b>${newFloor === 0 || oldFloor === 0 ? '（未滿榜按潛力排序）' : ''}</span>
+          <label class="meta" style="display:inline-flex;align-items:center;gap:6px">未玩排序
+            <select id="sel-unplayed-sort" aria-label="未玩曲排序">
+              <option value="easiest" ${state.unplayedSort === 'easiest' ? 'selected' : ''}>最易定數 ↑</option>
+              <option value="potential" ${state.unplayedSort === 'potential' ? 'selected' : ''}>最高潛力 ↓</option>
+            </select>
+          </label>
+        </div>`);
+      }
 
-      out.push(`<div class="section-head" style="margin-top:16px">
-        <div>
-          <span class="section-title">🆕 未玩過高潛力舊曲（B35 推薦）</span>
-          <div class="section-sub">SSS+ 可高於目前 B35 門檻 ${oldFloor} R（未滿 35 首則門檻 0）· 符合共 ${d.unplayedOldTotal || 0} 張${(d.unplayedOldTotal || 0) > 60 ? '（顯示前 60 張）' : ''}</div>
-        </div>
-      </div>`);
-      out.push(
-        state.viewMode === 'cards'
-          ? oldUnplayed.length
-            ? `<div class="cards-grid">${oldUnplayed.map((r, i) => renderUnplayedCard(r, i + 1)).join('')}</div>`
-            : '<div style="padding:16px;text-align:center;color:#94a3b8;font-size:12px;">暫無符合條件嘅未玩舊曲。</div>'
-          : renderUnplayedTable(oldUnplayed)
-      );
+      const contentParts = [];
+      if (showPlayed) {
+        contentParts.push(`<div class="section-head">
+          <span class="section-title">新曲 B15 推分建議（性價比前 25 首）</span>
+          <span class="section-sub">已玩歌曲 · 依「升分 ÷ 差距」排序</span>
+        </div>`);
+        contentParts.push(
+          state.viewMode === 'cards'
+            ? newSug.length
+              ? `<div class="cards-grid">${newSug.map((r, i) => renderSuggestCard(r, r.rankNo || i + 1)).join('')}</div>`
+              : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的已玩歌曲。</div>'
+            : renderTable(newSug, true)
+        );
+        contentParts.push(`<div class="section-head" style="margin-top:16px">
+          <span class="section-title">舊曲 B35 推分建議（性價比前 25 首）</span>
+          <span class="section-sub">已玩歌曲 · 依「升分 ÷ 差距」排序</span>
+        </div>`);
+        contentParts.push(
+          state.viewMode === 'cards'
+            ? oldSug.length
+              ? `<div class="cards-grid">${oldSug.map((r, i) => renderSuggestCard(r, r.rankNo || i + 1)).join('')}</div>`
+              : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的已玩歌曲。</div>'
+            : renderTable(oldSug, true)
+        );
+      }
+
+      if (showUnplayed) {
+        contentParts.push(`<div class="section-head" style="${showPlayed ? 'margin-top:20px;padding-top:14px;border-top:1px solid rgba(148,163,184,0.2)' : ''}">
+          <div>
+            <span class="section-title">🆕 未玩過高潛力新曲（B15 推薦）</span>
+            <div class="section-sub">SSS+ 可高於目前 B15 門檻 ${newFloor} R（未滿 15 首則門檻 0）· 符合共 ${d.unplayedNewTotal || 0} 張${(d.unplayedNewTotal || 0) > 60 ? '（顯示前 60 張）' : ''}</div>
+          </div>
+        </div>`);
+        contentParts.push(
+          state.viewMode === 'cards'
+            ? newUnplayed.length
+              ? `<div class="cards-grid">${newUnplayed.map((r, i) => renderUnplayedCard(r, i + 1)).join('')}</div>`
+              : '<div style="padding:16px;text-align:center;color:#94a3b8;font-size:12px;">暫無符合條件嘅未玩新曲（可能已玩齊或高定數曲目已被篩選）。</div>'
+            : renderUnplayedTable(newUnplayed)
+        );
+
+        contentParts.push(`<div class="section-head" style="margin-top:16px">
+          <div>
+            <span class="section-title">🆕 未玩過高潛力舊曲（B35 推薦）</span>
+            <div class="section-sub">SSS+ 可高於目前 B35 門檻 ${oldFloor} R（未滿 35 首則門檻 0）· 符合共 ${d.unplayedOldTotal || 0} 張${(d.unplayedOldTotal || 0) > 60 ? '（顯示前 60 張）' : ''}</div>
+          </div>
+        </div>`);
+        contentParts.push(
+          state.viewMode === 'cards'
+            ? oldUnplayed.length
+              ? `<div class="cards-grid">${oldUnplayed.map((r, i) => renderUnplayedCard(r, i + 1)).join('')}</div>`
+              : '<div style="padding:16px;text-align:center;color:#94a3b8;font-size:12px;">暫無符合條件嘅未玩舊曲。</div>'
+            : renderUnplayedTable(oldUnplayed)
+        );
+      }
+
+      out.push(`<div class="mai-anim-up">${contentParts.join('')}</div>`);
     }
     $res.innerHTML = out.join('');
+    if (state.tab === 'suggest') {
+      const sugOrder = ['played', 'both', 'unplayed'];
+      const curIdx = Math.max(0, sugOrder.indexOf(state.suggestMode));
+      const $ind = shadow.getElementById('sug-seg-ind');
+      if ($ind && state.prevSuggestModeIdx !== curIdx) {
+        animateSegIndicator($ind, state.prevSuggestModeIdx, curIdx);
+        state.prevSuggestModeIdx = curIdx;
+      }
+      $res.querySelectorAll('[data-sug-mode]').forEach((btn) => {
+        btn.onclick = () => {
+          const next = btn.dataset.sugMode;
+          if (next === state.suggestMode) return;
+          state.prevSuggestModeIdx = Math.max(0, sugOrder.indexOf(state.suggestMode));
+          state.suggestMode = next;
+          savePrefs({ suggestMode: next });
+          renderResults();
+        };
+      });
+    }
     const $uSort = shadow.getElementById('sel-unplayed-sort');
     if ($uSort) {
       $uSort.onchange = (e) => {
@@ -7916,9 +8103,12 @@
     if (!open) {
       closePosterPreview();
       closeDetailModal();
+      state.navAnim = '';
       restoreModalViewport();
       return;
     }
+    state.navScreen = 'menu';
+    state.navAnim = 'menu-in';
     applyModalViewport();
     render();
     // 如果有快取但記憶體未有完整 ratingData（例如重新整理頁面後第一次打開）
