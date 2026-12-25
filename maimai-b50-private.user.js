@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         maimai DX B50 直觀檢視器 (Private)
 // @namespace    local.maimai.b50.private
-// @version      1.6.0
-// @description  直接喺 maimai DX NET 一鍵睇自己/好友 B50、定數、DXRating 標籤/別名/譜面詳情、名牌板統計、遊玩次數排行（最多/最少）、香港中文機舖名單與距離排序；打直手機單手都睇得好清楚。
+// @version      1.7.0
+// @description  maimai DX B50/好友 B50、定數、DXRating 標籤/別名、名牌板統計、定數完成表＋一鍵匯出 B50/等級 PNG 總結圖、未玩過推分新歌推薦、遊玩次數排行、香港中文機舖地圖。
 // @match        https://maimaidx.jp/maimai-mobile/*
 // @match        https://maimaidx-eng.com/maimai-mobile/*
 // @grant        none
@@ -1987,6 +1987,102 @@
     return list.slice(0, 25);
   }
 
+  const UNPLAYED_RANK_TARGETS = [
+    { achv: 97.0, title: 'S' },
+    { achv: 98.0, title: 'S+' },
+    { achv: 99.0, title: 'SS' },
+    { achv: 99.5, title: 'SS+' },
+    { achv: 100.0, title: 'SSS' },
+    { achv: 100.5, title: 'SSS+' },
+  ];
+
+  // 從曲庫搵出從未玩過、而且達到玩家 B15/B35 門檻評價就可以進榜推分嘅譜面
+  function computeUnplayedCandidates(db, playedKeySet, newFloor, oldFloor, region, gameVer, includePrevVer) {
+    const removed = new Set(getRemovedSongs(region, gameVer));
+    const unplayedNew = [];
+    const unplayedOld = [];
+    const seen = new Set();
+
+    const scan = (map) => {
+      if (!map) return;
+      map.forEach((song) => {
+        if (!song || !song.name || removed.has(song.name)) return;
+        const isNew = song.debut === gameVer || (includePrevVer && song.debut === gameVer - 1);
+        const floor = isNew ? newFloor : oldFloor;
+        const lvArr = Array.isArray(song.lv) ? song.lv : [];
+        for (let diff = 0; diff < Math.min(5, lvArr.length); diff++) {
+          const rawLv = lvArr[diff];
+          if (typeof rawLv !== 'number' || rawLv === 0) continue;
+          const k = getSongKey(song.name, song.genre, song.dx, diff);
+          if (seen.has(k) || playedKeySet.has(k)) continue;
+          seen.add(k);
+
+          const level = Math.abs(rawLv);
+          const isEstimated = rawLv < 0;
+          const sssPlusRt = Math.floor(getRating(level, 100.5));
+          if (sssPlusRt <= floor) continue;
+
+          let req = null;
+          let reqRt = 0;
+          let reqRankIdx = UNPLAYED_RANK_TARGETS.length - 1;
+          for (let ri = 0; ri < UNPLAYED_RANK_TARGETS.length; ri++) {
+            const rk = UNPLAYED_RANK_TARGETS[ri];
+            const rt = Math.floor(getRating(level, rk.achv));
+            if (rt > floor) {
+              req = rk;
+              reqRt = rt;
+              reqRankIdx = ri;
+              break;
+            }
+          }
+          if (!req) continue;
+
+          const rec = {
+            songName: song.name,
+            genre: song.genre || '',
+            chartType: song.dx,
+            difficulty: diff,
+            level,
+            isEstimated,
+            version: song.debut,
+            achievement: 0,
+            fcap: null,
+            sync: null,
+            dxscore: null,
+            isNew,
+            isUnplayed: true,
+            coverUrls: getCoverUrls({ songName: song.name }, song),
+            reqRank: req.title,
+            reqAchv: req.achv,
+            reqRankIdx,
+            reqRating: reqRt,
+            floorDelta: reqRt - floor,
+            sssPlusRating: sssPlusRt,
+            maxDelta: sssPlusRt - floor,
+          };
+          if (isNew) unplayedNew.push(rec);
+          else unplayedOld.push(rec);
+        }
+      });
+    };
+
+    scan(db.standardMap);
+    scan(db.dxMap);
+
+    // 當已滿 B15/B35（floor > 0）時，優先顯示「夠力進榜入面定數最低（最易打到）」嘅未玩曲目；
+    // 未滿榜（floor === 0）時改按最高潛力排序，避免前 60 張全部係低難度 BASIC。
+    const cmpEasiest = (a, b) => a.level - b.level || b.maxDelta - a.maxDelta || a.difficulty - b.difficulty;
+    const cmpPotential = (a, b) => b.maxDelta - a.maxDelta || a.level - b.level || a.difficulty - b.difficulty;
+    unplayedNew.sort(newFloor > 0 ? cmpEasiest : cmpPotential);
+    unplayedOld.sort(oldFloor > 0 ? cmpEasiest : cmpPotential);
+    return {
+      unplayedNewCandidates: unplayedNew.slice(0, 60),
+      unplayedOldCandidates: unplayedOld.slice(0, 60),
+      unplayedNewTotal: unplayedNew.length,
+      unplayedOldTotal: unplayedOld.length,
+    };
+  }
+
   function analyzeRating(baseDb, rawRecords, region, gameVer, overridesText) {
     // 複製一份 SongDatabase，避免手動覆蓋污染原始快取
     const db = new SongDatabase(gameVer, region);
@@ -1998,11 +2094,13 @@
     const includePrevVer = gameVer >= GameVersion.CiRCLE;
     const newRecords = [];
     const oldRecords = [];
+    const playedKeySet = new Set();
     let estimatedCount = 0;
     let unknownFcapTargetCount = 0;
 
     for (const rec of rawRecords) {
       if (removed.has(rec.songName)) continue;
+      playedKeySet.add(getSongKey(rec.songName, rec.genre, rec.chartType, rec.difficulty));
       const props = db.getSongProperties(rec.songName, rec.genre, rec.chartType);
       const rawLv = props && typeof props.lv[rec.difficulty] === 'number' ? props.lv[rec.difficulty] : 0;
 
@@ -2067,6 +2165,18 @@
       if (oldRecords[i].fcapUnknown) unknownFcapTargetCount++;
     }
 
+    const newFloor = newTopCount >= NUM_TOP_NEW ? newRecords[newTopCount - 1].intRating : 0;
+    const oldFloor = oldTopCount >= NUM_TOP_OLD ? oldRecords[oldTopCount - 1].intRating : 0;
+    const unplayed = computeUnplayedCandidates(
+      db,
+      playedKeySet,
+      newFloor,
+      oldFloor,
+      region,
+      gameVer,
+      includePrevVer
+    );
+
     return {
       newRecords,
       oldRecords,
@@ -2074,13 +2184,112 @@
       oldTopCount,
       newSum,
       oldSum,
+      newFloor,
+      oldFloor,
       total: newSum + oldSum,
       estimatedCount,
       unknownFcapTargetCount,
       includePrevVer,
       newCandidates: computeCandidates(newRecords, newTopCount, includePrevVer),
       oldCandidates: computeCandidates(oldRecords, oldTopCount, includePrevVer),
+      ...unplayed,
     };
+  }
+
+  function buildLevelBoardData(baseDb, records, region, gameVer, targetBucket) {
+    const removed = new Set(getRemovedSongs(region, gameVer));
+    const bestByKey = new Map();
+    for (const r of records || []) {
+      const k = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+      const prev = bestByKey.get(k);
+      if (!prev || r.achievement > prev.achievement) bestByKey.set(k, r);
+    }
+
+    const items = [];
+    const seen = new Set();
+    const scan = (map) => {
+      if (!map) return;
+      map.forEach((song) => {
+        if (!song || !song.name || removed.has(song.name)) return;
+        const lvArr = Array.isArray(song.lv) ? song.lv : [];
+        for (let diff = 0; diff < Math.min(5, lvArr.length); diff++) {
+          const rawLv = lvArr[diff];
+          if (typeof rawLv !== 'number' || rawLv === 0) continue;
+          const bucket = getOfficialLevelBucket(rawLv, gameVer);
+          if (bucket !== targetBucket) continue;
+          const k = getSongKey(song.name, song.genre, song.dx, diff);
+          if (seen.has(k)) continue;
+          seen.add(k);
+          const rec = bestByKey.get(k) || null;
+          const absLv = Math.abs(rawLv);
+          const decKey = (Math.round(absLv * 10) / 10).toFixed(1);
+          const subLabel = `.${decKey.split('.')[1] || '0'}`;
+          items.push({
+            key: k,
+            songName: song.name,
+            genre: song.genre || '',
+            chartType: song.dx,
+            difficulty: diff,
+            level: absLv,
+            decKey,
+            subLabel,
+            isEstimated: rawLv < 0,
+            debut: song.debut,
+            version: song.debut,
+            coverUrls: rec?.coverUrls || getCoverUrls({ songName: song.name }, song),
+            rec,
+            played: Boolean(rec),
+            achievement: rec ? rec.achievement : 0,
+            rankTitle: rec ? rec.rankTitle || getRankByAchv(rec.achievement).title : '',
+            fcap: rec ? rec.fcap : null,
+            sync: rec ? rec.sync : null,
+          });
+        }
+      });
+    };
+    if (baseDb) {
+      scan(baseDb.standardMap);
+      scan(baseDb.dxMap);
+    }
+
+    const stats = {
+      all: items.length,
+      clear: 0,
+      s: 0, sp: 0, ss: 0, ssp: 0, sss: 0, sssp: 0,
+      sync: 0, fc: 0, fcp: 0, ap: 0, app: 0,
+      fs: 0, fsp: 0, fdx: 0, fdxp: 0,
+    };
+    const groupMap = new Map();
+    for (const it of items) {
+      if (it.played && it.achievement >= 80) stats.clear++;
+      if (it.achievement >= 97.0) stats.s++;
+      if (it.achievement >= 98.0) stats.sp++;
+      if (it.achievement >= 99.0) stats.ss++;
+      if (it.achievement >= 99.5) stats.ssp++;
+      if (it.achievement >= 100.0) stats.sss++;
+      if (it.achievement >= 100.5) stats.sssp++;
+      if (it.sync) stats.sync++;
+      if (['FC', 'FC+', 'AP', 'AP+'].includes(it.fcap)) stats.fc++;
+      if (['FC+', 'AP', 'AP+'].includes(it.fcap)) stats.fcp++;
+      if (['AP', 'AP+'].includes(it.fcap)) stats.ap++;
+      if (it.fcap === 'AP+') stats.app++;
+      if (['FS', 'FS+', 'FSD', 'FSD+'].includes(it.sync)) stats.fs++;
+      if (['FS+', 'FSD', 'FSD+'].includes(it.sync)) stats.fsp++;
+      if (['FSD', 'FSD+'].includes(it.sync)) stats.fdx++;
+      if (it.sync === 'FSD+') stats.fdxp++;
+
+      if (!groupMap.has(it.decKey)) groupMap.set(it.decKey, []);
+      groupMap.get(it.decKey).push(it);
+    }
+
+    const groups = Array.from(groupMap.entries())
+      .sort((a, b) => parseFloat(b[0]) - parseFloat(a[0]))
+      .map(([decKey, list]) => {
+        list.sort((a, b) => b.achievement - a.achievement || a.songName.localeCompare(b.songName));
+        return { decKey, subLabel: `.${decKey.split('.')[1] || '0'}`, items: list };
+      });
+
+    return { bucket: targetBucket, items, groups, stats };
   }
 
   // =========================================================================
@@ -3006,6 +3215,118 @@
     .pc-mini-tag { color: #93c5fd; font-weight: 700; margin-left: 4px; }
     .btn-danger { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.45); color: #fecaca; }
     .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.3); }
+    .board-pills { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 10px; }
+    .board-pill {
+      display: inline-flex;
+      flex-direction: column;
+      align-items: center;
+      min-width: 52px;
+      padding: 4px 7px;
+      border-radius: 8px;
+      background: #0f172a;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.2;
+    }
+    .board-pill-k { font-size: 9.5px; font-weight: 800; color: #94a3b8; }
+    .board-pill-v { font-size: 12.5px; font-weight: 900; color: #f8fafc; }
+    .board-row { display: flex; gap: 8px; align-items: flex-start; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(148, 163, 184, 0.14); }
+    .board-row-lbl { flex: 0 0 38px; font-size: 18px; font-weight: 900; color: #7dd3fc; font-variant-numeric: tabular-nums; padding-top: 4px; text-align: center; }
+    .board-tiles { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(56px, 1fr)); gap: 5px; min-width: 0; }
+    .board-tile {
+      position: relative;
+      aspect-ratio: 1 / 1;
+      border-radius: 7px;
+      overflow: hidden;
+      border: 2px solid var(--diff-color, #a855f7);
+      background: #0f172a;
+      cursor: pointer;
+    }
+    .board-tile img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .board-tile .cover-ph { font-size: 14px; }
+    .board-tile-scrim {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      font-weight: 900;
+      font-size: 11px;
+      letter-spacing: -0.02em;
+      text-shadow: 0 1px 4px rgba(0, 0, 0, 0.95);
+      pointer-events: none;
+    }
+    .board-tile.unplayed .board-tile-scrim { background: rgba(2, 6, 23, 0.78); color: #64748b; font-size: 10px; }
+    .board-tile.rank-low .board-tile-scrim { background: rgba(15, 23, 42, 0.62); color: #e2e8f0; }
+    .board-tile.rank-s .board-tile-scrim { background: rgba(245, 158, 11, 0.25); color: #fde68a; }
+    .board-tile.rank-ss .board-tile-scrim { background: rgba(251, 146, 60, 0.26); color: #fed7aa; }
+    .board-tile.rank-sss .board-tile-scrim { background: rgba(56, 189, 248, 0.28); color: #e0f2fe; }
+    .board-tile.rank-sssp .board-tile-scrim { background: linear-gradient(135deg, rgba(244, 114, 182, 0.3), rgba(56, 189, 248, 0.3), rgba(250, 204, 21, 0.32)); color: #fff; }
+    .board-tile-ct {
+      position: absolute;
+      top: 1px;
+      right: 1px;
+      padding: 0 3px;
+      border-radius: 3px;
+      font-size: 8px;
+      font-weight: 900;
+      background: rgba(2, 6, 23, 0.8);
+      color: #fdba74;
+    }
+    .board-tile-ct.std { color: #7dd3fc; }
+    .board-tile-fc {
+      position: absolute;
+      bottom: 1px;
+      right: 1px;
+      padding: 0 3px;
+      border-radius: 3px;
+      font-size: 8px;
+      font-weight: 900;
+      background: rgba(2, 6, 23, 0.85);
+      color: #6ee7b7;
+    }
+    .board-tile-fc.ap { color: #fde047; }
+    .unplayed-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 3px;
+      padding: 3px 7px;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+    .poster-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 2147483180;
+      background: rgba(2, 6, 23, 0.88);
+      backdrop-filter: blur(5px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: max(12px, env(safe-area-inset-top, 0px)) max(12px, env(safe-area-inset-right, 0px)) max(12px, env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px));
+    }
+    .poster-backdrop.open { display: flex; }
+    .poster-card {
+      width: min(760px, 100%);
+      max-height: 92dvh;
+      display: flex;
+      flex-direction: column;
+      background: #0f172a;
+      border: 1px solid rgba(148, 163, 184, 0.3);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.8);
+    }
+    .poster-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid rgba(148, 163, 184, 0.16); }
+    .poster-body { flex: 1; overflow: auto; -webkit-overflow-scrolling: touch; padding: 12px; text-align: center; background: #020617; }
+    .poster-body img { max-width: 100%; height: auto; border-radius: 8px; box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6); }
+    .poster-foot { display: flex; gap: 8px; justify-content: flex-end; align-items: center; flex-wrap: wrap; padding: 10px 14px; border-top: 1px solid rgba(148, 163, 184, 0.16); }
     .toast {
       position: fixed;
       top: max(14px, env(safe-area-inset-top, 0px));
@@ -3284,6 +3605,16 @@
     pcDiffFilter: 'all',
     pcSearch: '',
     pcSingleLoading: false,
+    // v1.7.0 定數完成表、PNG 分享圖生成、未玩過歌曲推薦排序
+    boardLevel: '14',
+    posterTheme: savedPrefs.posterTheme || 'pastel', // pastel | dark
+    posterOpen: false,
+    posterUrl: '',
+    posterBlob: null,
+    posterFileName: 'maimai-b50.png',
+    posterTitle: '',
+    posterGenerating: false,
+    unplayedSort: 'easiest', // easiest | potential
   };
 
   // 只從本地讀快取（唔會發網絡請求）
@@ -3339,6 +3670,9 @@
     <div class="detail-backdrop" id="detail-backdrop" role="dialog" aria-modal="true" aria-label="譜面詳情">
       <div class="detail-card" id="detail-card"></div>
     </div>
+    <div class="poster-backdrop" id="poster-backdrop" role="dialog" aria-modal="true" aria-label="圖片預覽">
+      <div class="poster-card" id="poster-card"></div>
+    </div>
     <div class="toast" id="toast"></div>`;
   document.body.appendChild(host);
 
@@ -3351,6 +3685,8 @@
   const $body = shadow.getElementById('body');
   const $detailBackdrop = shadow.getElementById('detail-backdrop');
   const $detailCard = shadow.getElementById('detail-card');
+  const $posterBackdrop = shadow.getElementById('poster-backdrop');
+  const $posterCard = shadow.getElementById('poster-card');
   const $toast = shadow.getElementById('toast');
 
   // 安全嘅圖片錯誤後備（唔用 inline onerror，避免 CSP/XSS 問題）
@@ -3783,6 +4119,1302 @@
   function closeDetailModal() {
     state.detailRecord = null;
     $detailBackdrop.classList.remove('open');
+  }
+
+  // =========================================================================
+  // v1.7.0 定數完成表 & B50 分享分析圖（HTML5 Canvas PNG 本地生成，無需後端）
+  // =========================================================================
+
+  function loadCorsImage(urls, timeoutMs = 6000) {
+    const list = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);
+    if (!list.length) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let idx = 0;
+      let settled = false;
+      let timer = null;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(res);
+      };
+      const tryNext = () => {
+        if (settled) return;
+        if (idx >= list.length) return done(null);
+        const url = list[idx++];
+        if (timer) clearTimeout(timer);
+        let img;
+        try {
+          img = new Image();
+        } catch {
+          return done(null);
+        }
+        img.crossOrigin = 'anonymous';
+        img.referrerPolicy = 'no-referrer';
+        timer = setTimeout(() => {
+          img.onload = null;
+          img.onerror = null;
+          tryNext();
+        }, timeoutMs);
+        img.onload = () => {
+          if (img.naturalWidth > 0 && img.naturalHeight > 0) done(img);
+          else tryNext();
+        };
+        img.onerror = () => tryNext();
+        img.src = url;
+      };
+      tryNext();
+    });
+  }
+
+  async function loadImagesPool(entries, concurrency = 8, onProgress = null) {
+    const result = new Map();
+    const urlPromiseCache = new Map();
+    const unique = [];
+    const seenKeys = new Set();
+    for (const e of entries || []) {
+      if (!e || !e.key || seenKeys.has(e.key)) continue;
+      seenKeys.add(e.key);
+      const urls = [e.coverUrls?.primary, e.coverUrls?.fallback, e.coverUrls?.fallback2].filter(Boolean);
+      if (!urls.length) {
+        result.set(e.key, null);
+        continue;
+      }
+      unique.push({ key: e.key, urls });
+    }
+    const total = unique.length;
+    let doneCount = 0;
+    if (onProgress) onProgress(0, total);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < unique.length) {
+        const cur = unique[cursor++];
+        const cacheKey = cur.urls.join('|');
+        let p = urlPromiseCache.get(cacheKey);
+        if (!p) {
+          p = loadCorsImage(cur.urls);
+          urlPromiseCache.set(cacheKey, p);
+        }
+        const img = await p;
+        result.set(cur.key, img);
+        doneCount++;
+        if (onProgress) onProgress(doneCount, total);
+      }
+    };
+    const workers = [];
+    const count = Math.min(Math.max(1, concurrency), unique.length || 1);
+    for (let i = 0; i < count; i++) workers.push(worker());
+    await Promise.all(workers);
+    return result;
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rad = Math.max(0, Math.min(r, w / 2, h / 2));
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.lineTo(x + w - rad, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+    ctx.lineTo(x + w, y + h - rad);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+    ctx.lineTo(x + rad, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+    ctx.lineTo(x, y + rad);
+    ctx.quadraticCurveTo(x, y, x + rad, y);
+    ctx.closePath();
+  }
+
+  function drawRoundedCover(ctx, img, x, y, w, h, r, fallbackColor) {
+    ctx.save();
+    roundRectPath(ctx, x, y, w, h, r);
+    ctx.clip();
+    if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      const iw = img.naturalWidth;
+      const ih = img.naturalHeight;
+      const scale = Math.max(w / iw, h / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      ctx.drawImage(img, x + (w - dw) / 2, y + (h - dh) / 2, dw, dh);
+    } else {
+      ctx.fillStyle = fallbackColor || '#1e293b';
+      ctx.fillRect(x, y, w, h);
+    }
+    ctx.restore();
+  }
+
+  function truncateCanvasText(ctx, text, maxW) {
+    const str = String(text || '');
+    if (ctx.measureText(str).width <= maxW) return str;
+    let lo = 0;
+    let hi = str.length;
+    const ell = '…';
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (ctx.measureText(str.slice(0, mid) + ell).width <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return str.slice(0, lo) + ell;
+  }
+
+  function getPosterPalette(theme) {
+    if (theme === 'dark') {
+      return {
+        isDark: true,
+        bgTop: '#0b1120',
+        bgMid: '#0f172a',
+        bgBot: '#1e1b4b',
+        orbA: 'rgba(56, 189, 248, 0.22)',
+        orbB: 'rgba(244, 114, 182, 0.18)',
+        orbC: 'rgba(129, 140, 248, 0.20)',
+        panelBg: 'rgba(15, 23, 42, 0.78)',
+        panelBorder: 'rgba(148, 163, 184, 0.24)',
+        cardBg: 'rgba(30, 41, 59, 0.86)',
+        cardBorder: 'rgba(148, 163, 184, 0.22)',
+        pillBg: 'rgba(15, 23, 42, 0.82)',
+        ink: '#f8fafc',
+        inkSub: '#cbd5e1',
+        inkMuted: '#94a3b8',
+        accentA: '#38bdf8',
+        accentB: '#f472b6',
+        accentC: '#a78bfa',
+        trackBg: 'rgba(51, 65, 85, 0.6)',
+        gridLine: 'rgba(148, 163, 184, 0.22)',
+        tilePh: '#1e293b',
+      };
+    }
+    return {
+      isDark: false,
+      bgTop: '#e0f2fe',
+      bgMid: '#f3e8ff',
+      bgBot: '#fce7f3',
+      orbA: 'rgba(56, 189, 248, 0.28)',
+      orbB: 'rgba(244, 114, 182, 0.24)',
+      orbC: 'rgba(167, 139, 250, 0.24)',
+      panelBg: 'rgba(255, 255, 255, 0.78)',
+      panelBorder: 'rgba(148, 163, 184, 0.35)',
+      cardBg: 'rgba(255, 255, 255, 0.92)',
+      cardBorder: 'rgba(100, 116, 139, 0.20)',
+      pillBg: 'rgba(255, 255, 255, 0.86)',
+      ink: '#0f172a',
+      inkSub: '#334155',
+      inkMuted: '#64748b',
+      accentA: '#0284c7',
+      accentB: '#db2777',
+      accentC: '#6366f1',
+      trackBg: 'rgba(148, 163, 184, 0.25)',
+      gridLine: 'rgba(100, 116, 139, 0.25)',
+      tilePh: '#cbd5e1',
+    };
+  }
+
+  function paintPosterBackground(ctx, W, H, pal) {
+    const bg = ctx.createLinearGradient(0, 0, W * 0.4, H);
+    bg.addColorStop(0, pal.bgTop);
+    bg.addColorStop(0.5, pal.bgMid);
+    bg.addColorStop(1, pal.bgBot);
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    const drawOrb = (cx, cy, rad, color) => {
+      const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, rad);
+      g.addColorStop(0, color);
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, W, H);
+    };
+    drawOrb(W * 0.14, H * 0.08, Math.min(W, H) * 0.52, pal.orbA);
+    drawOrb(W * 0.88, H * 0.22, Math.min(W, H) * 0.48, pal.orbB);
+    drawOrb(W * 0.5, H * 0.92, Math.min(W, H) * 0.55, pal.orbC);
+  }
+
+  function getBoardRankClass(it) {
+    if (!it.played || it.achievement <= 0) return 'unplayed';
+    if (it.achievement >= 100.5) return 'rank-sssp';
+    if (it.achievement >= 100.0) return 'rank-sss';
+    if (it.achievement >= 99.0) return 'rank-ss';
+    if (it.achievement >= 97.0) return 'rank-s';
+    return 'rank-low';
+  }
+
+  function getCanvasTileOverlay(it) {
+    if (!it.played || it.achievement <= 0) {
+      return { bg: 'rgba(15, 23, 42, 0.72)', fg: '#94a3b8', label: '' };
+    }
+    if (it.achievement >= 100.5) {
+      return {
+        gradient: ['rgba(244, 114, 182, 0.34)', 'rgba(56, 189, 248, 0.34)', 'rgba(250, 204, 21, 0.38)'],
+        fg: '#fef9c3',
+        label: 'SSS+',
+      };
+    }
+    if (it.achievement >= 100.0) {
+      return { bg: 'rgba(14, 165, 233, 0.32)', fg: '#e0f2fe', label: 'SSS' };
+    }
+    if (it.achievement >= 99.5) {
+      return { bg: 'rgba(249, 115, 22, 0.30)', fg: '#ffedd5', label: 'SS+' };
+    }
+    if (it.achievement >= 99.0) {
+      return { bg: 'rgba(245, 158, 11, 0.28)', fg: '#fef3c7', label: 'SS' };
+    }
+    if (it.achievement >= 98.0) {
+      return { bg: 'rgba(234, 179, 8, 0.24)', fg: '#fef08a', label: 'S+' };
+    }
+    if (it.achievement >= 97.0) {
+      return { bg: 'rgba(234, 179, 8, 0.20)', fg: '#fef9c3', label: 'S' };
+    }
+    return { bg: 'rgba(15, 23, 42, 0.56)', fg: '#cbd5e1', label: it.rankTitle || '' };
+  }
+
+  function canvasToPngBlob(canvas) {
+    return new Promise((resolve, reject) => {
+      if (canvas.toBlob) {
+        canvas.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error('PNG 轉換失敗（Canvas 回傳空檔案）'));
+        }, 'image/png');
+        return;
+      }
+      try {
+        const dataUrl = canvas.toDataURL('image/png');
+        const parts = dataUrl.split(',');
+        const bin = atob(parts[1] || '');
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        resolve(new Blob([bytes], { type: 'image/png' }));
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  const FONT_STACK = '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang HK", "Noto Sans TC", "Hiragino Sans", sans-serif';
+
+  async function generateLevelBoardCanvas(boardData, profile, region, gameVer, theme, onProgress) {
+    const pal = getPosterPalette(theme);
+    const groups = boardData.groups || [];
+    const st = boardData.stats || { all: 0 };
+
+    // 動態揀列數，確保高曲數等級（如 13/13+）總像素依然低於 iOS Safari 16.7M 限制
+    const maxSafePixels = 14500000;
+    const W = 1400;
+    const padX = 36;
+    const lblW = 86;
+    const rowPad = 14;
+    const gap = 8;
+    const headerH = 264;
+    const footerH = 62;
+    const innerW = W - padX * 2 - lblW - rowPad * 2;
+    let cols = 12;
+    let tileSize = Math.floor((innerW - gap * (cols - 1)) / cols);
+    const computeH = (c, ts) => {
+      let sum = headerH + footerH;
+      for (const g of groups) {
+        const rows = Math.max(1, Math.ceil((g.items?.length || 0) / c));
+        sum += rows * ts + Math.max(0, rows - 1) * gap + rowPad * 2 + 12;
+      }
+      return Math.max(sum, headerH + footerH + 140);
+    };
+    let H = computeH(cols, tileSize);
+    while (W * H > maxSafePixels && cols < 24) {
+      cols += 2;
+      tileSize = Math.floor((innerW - gap * (cols - 1)) / cols);
+      H = computeH(cols, tileSize);
+    }
+
+    const entries = [];
+    groups.forEach((g) => {
+      (g.items || []).forEach((it) => entries.push({ key: it.key, coverUrls: it.coverUrls }));
+    });
+    const imgMap = await loadImagesPool(entries, 8, onProgress);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('瀏覽器唔支援 Canvas 2D');
+    ctx.textBaseline = 'middle';
+
+    paintPosterBackground(ctx, W, H, pal);
+
+    // Header Panel
+    roundRectPath(ctx, padX, 24, W - padX * 2, 120, 22);
+    ctx.fillStyle = pal.panelBg;
+    ctx.fill();
+    ctx.strokeStyle = pal.panelBorder;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.fillStyle = pal.accentA;
+    ctx.font = `900 16px ${FONT_STACK}`;
+    ctx.fillText('LEVEL COMPLETION TABLE · 定數完成表', padX + 26, 56);
+
+    ctx.fillStyle = pal.ink;
+    ctx.font = `900 48px ${FONT_STACK}`;
+    ctx.fillText(`LEVEL ${boardData.bucket}`, padX + 26, 102);
+
+    const playerName = profile?.playerName || 'Player';
+    const verLabel = getVersionName(gameVer);
+    const regionLabel = region === 'jp' ? 'JP 日本版' : 'INTL 國際版';
+    ctx.textAlign = 'right';
+    ctx.fillStyle = pal.ink;
+    ctx.font = `800 22px ${FONT_STACK}`;
+    ctx.fillText(truncateCanvasText(ctx, playerName, 440), W - padX - 26, 62);
+    ctx.fillStyle = pal.inkSub;
+    ctx.font = `600 15px ${FONT_STACK}`;
+    ctx.fillText(`${regionLabel} · ${verLabel} · 總數 ${st.all} 譜面`, W - padX - 26, 94);
+    ctx.fillStyle = pal.inkMuted;
+    ctx.font = `600 14px ${FONT_STACK}`;
+    ctx.fillText(new Date().toISOString().slice(0, 10), W - padX - 26, 118);
+    ctx.textAlign = 'left';
+
+    // Summary pills (2 rows)
+    const drawPillRow = (pills, y) => {
+      const gapP = 8;
+      const pw = (W - padX * 2 - gapP * (pills.length - 1)) / pills.length;
+      pills.forEach((p, i) => {
+        const px = padX + i * (pw + gapP);
+        roundRectPath(ctx, px, y, pw, 44, 10);
+        ctx.fillStyle = pal.pillBg;
+        ctx.fill();
+        ctx.strokeStyle = p.color || pal.panelBorder;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+        ctx.textAlign = 'center';
+        ctx.fillStyle = p.color || pal.inkMuted;
+        ctx.font = `800 12px ${FONT_STACK}`;
+        ctx.fillText(p.label, px + pw / 2, y + 14);
+        ctx.fillStyle = pal.ink;
+        ctx.font = `900 17px ${FONT_STACK}`;
+        ctx.fillText(`${p.val}`, px + pw / 2, y + 32);
+      });
+      ctx.textAlign = 'left';
+    };
+
+    drawPillRow([
+      { label: 'CLEAR / ALL', val: `${st.clear || 0}/${st.all || 0}`, color: pal.accentA },
+      { label: 'S', val: st.s || 0, color: '#d97706' },
+      { label: 'S+', val: st.sp || 0, color: '#f59e0b' },
+      { label: 'SS', val: st.ss || 0, color: '#ea580c' },
+      { label: 'SS+', val: st.ssp || 0, color: '#f97316' },
+      { label: 'SSS', val: st.sss || 0, color: '#0284c7' },
+      { label: 'SSS+', val: st.sssp || 0, color: '#ec4899' },
+    ], 154);
+
+    drawPillRow([
+      { label: 'SYNC', val: st.sync || 0, color: '#6366f1' },
+      { label: 'FC', val: st.fc || 0, color: '#10b981' },
+      { label: 'FC+', val: st.fcp || 0, color: '#059669' },
+      { label: 'AP', val: st.ap || 0, color: '#ca8a04' },
+      { label: 'AP+', val: st.app || 0, color: '#a16207' },
+      { label: 'FS', val: st.fs || 0, color: '#0284c7' },
+      { label: 'FS+', val: st.fsp || 0, color: '#0369a1' },
+      { label: 'FDX', val: st.fdx || 0, color: '#d97706' },
+      { label: 'FDX+', val: st.fdxp || 0, color: '#db2777' },
+    ], 204);
+
+    // Multi-segment progress bar
+    const barX = padX;
+    const barY = 254;
+    const barW = W - padX * 2;
+    const barH = 10;
+    roundRectPath(ctx, barX, barY, barW, barH, 5);
+    ctx.fillStyle = pal.trackBg;
+    ctx.fill();
+    if (st.all > 0) {
+      ctx.save();
+      roundRectPath(ctx, barX, barY, barW, barH, 5);
+      ctx.clip();
+      const segs = [
+        { val: st.sssp || 0, color: '#ec4899' },
+        { val: Math.max(0, (st.sss || 0) - (st.sssp || 0)), color: '#38bdf8' },
+        { val: Math.max(0, (st.ssp || 0) - (st.sss || 0)), color: '#fb923c' },
+        { val: Math.max(0, (st.ss || 0) - (st.ssp || 0)), color: '#f59e0b' },
+        { val: Math.max(0, (st.s || 0) - (st.ss || 0)), color: '#facc15' },
+        { val: Math.max(0, (st.clear || 0) - (st.s || 0)), color: '#64748b' },
+      ];
+      let curX = barX;
+      segs.forEach((seg) => {
+        if (seg.val <= 0) return;
+        const sw = (seg.val / st.all) * barW;
+        ctx.fillStyle = seg.color;
+        ctx.fillRect(curX, barY, sw + 0.5, barH);
+        curX += sw;
+      });
+      ctx.restore();
+    }
+
+    // Group rows (.5, .4, .3, ...)
+    let curY = headerH + 8;
+    if (!groups.length) {
+      roundRectPath(ctx, padX, curY, W - padX * 2, 100, 16);
+      ctx.fillStyle = pal.panelBg;
+      ctx.fill();
+      ctx.textAlign = 'center';
+      ctx.fillStyle = pal.inkMuted;
+      ctx.font = `700 20px ${FONT_STACK}`;
+      ctx.fillText('暫無此等級嘅定數譜面資料', W / 2, curY + 50);
+      ctx.textAlign = 'left';
+    } else {
+      for (const g of groups) {
+        const list = g.items || [];
+        const rows = Math.max(1, Math.ceil(list.length / cols));
+        const groupH = rows * tileSize + Math.max(0, rows - 1) * gap + rowPad * 2;
+        roundRectPath(ctx, padX, curY, W - padX * 2, groupH, 16);
+        ctx.fillStyle = pal.panelBg;
+        ctx.fill();
+        ctx.strokeStyle = pal.panelBorder;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        // Left constant label
+        const lblCx = padX + lblW / 2;
+        const lblCy = curY + groupH / 2;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = pal.accentA;
+        ctx.font = `900 32px ${FONT_STACK}`;
+        ctx.fillText(g.subLabel, lblCx, lblCy - 10);
+        ctx.fillStyle = pal.inkMuted;
+        ctx.font = `700 13px ${FONT_STACK}`;
+        const gDone = list.filter((x) => x.achievement >= 100.0).length;
+        ctx.fillText(`${gDone}/${list.length}`, lblCx, lblCy + 18);
+        ctx.textAlign = 'left';
+
+        // Vertical divider
+        ctx.strokeStyle = pal.gridLine;
+        ctx.beginPath();
+        ctx.moveTo(padX + lblW, curY + 14);
+        ctx.lineTo(padX + lblW, curY + groupH - 14);
+        ctx.stroke();
+
+        const startX = padX + lblW + rowPad;
+        const startY = curY + rowPad;
+        list.forEach((it, idx) => {
+          const r = Math.floor(idx / cols);
+          const c = idx % cols;
+          const tx = startX + c * (tileSize + gap);
+          const ty = startY + r * (tileSize + gap);
+          const img = imgMap.get(it.key);
+          const diffCol = DIFF_COLORS[it.difficulty] || '#a855f7';
+
+          drawRoundedCover(ctx, img, tx, ty, tileSize, tileSize, 9, pal.tilePh);
+
+          // Overlay scrim
+          const ov = getCanvasTileOverlay(it);
+          ctx.save();
+          roundRectPath(ctx, tx, ty, tileSize, tileSize, 9);
+          ctx.clip();
+          if (ov.gradient) {
+            const og = ctx.createLinearGradient(tx, ty, tx + tileSize, ty + tileSize);
+            og.addColorStop(0, ov.gradient[0]);
+            og.addColorStop(0.5, ov.gradient[1]);
+            og.addColorStop(1, ov.gradient[2]);
+            ctx.fillStyle = og;
+          } else {
+            ctx.fillStyle = ov.bg;
+          }
+          ctx.fillRect(tx, ty, tileSize, tileSize);
+
+          if (!img) {
+            ctx.fillStyle = it.played ? 'rgba(255,255,255,0.75)' : 'rgba(203,213,225,0.7)';
+            ctx.font = `700 ${Math.max(9, Math.round(tileSize * 0.11))}px ${FONT_STACK}`;
+            ctx.textAlign = 'center';
+            ctx.fillText(truncateCanvasText(ctx, it.songName, tileSize - 8), tx + tileSize / 2, ty + tileSize - 12);
+          }
+
+          if (ov.label) {
+            const fs = Math.max(12, Math.round(tileSize * (ov.label.length >= 4 ? 0.22 : 0.26)));
+            ctx.font = `900 ${fs}px ${FONT_STACK}`;
+            ctx.textAlign = 'center';
+            ctx.lineWidth = 4;
+            ctx.strokeStyle = 'rgba(0, 0, 0, 0.78)';
+            ctx.strokeText(ov.label, tx + tileSize / 2, ty + tileSize / 2);
+            ctx.fillStyle = ov.fg;
+            ctx.fillText(ov.label, tx + tileSize / 2, ty + tileSize / 2);
+          }
+          ctx.restore();
+
+          // Difficulty border
+          roundRectPath(ctx, tx + 1, ty + 1, tileSize - 2, tileSize - 2, 9);
+          ctx.strokeStyle = diffCol;
+          ctx.lineWidth = it.achievement >= 100.5 ? 3 : 2;
+          ctx.stroke();
+
+          // DX/STD corner badge
+          const ctTxt = it.chartType === ChartType.DX ? 'DX' : 'STD';
+          const bw = ctTxt === 'DX' ? 22 : 27;
+          roundRectPath(ctx, tx + tileSize - bw - 3, ty + 3, bw, 14, 4);
+          ctx.fillStyle = 'rgba(2, 6, 23, 0.82)';
+          ctx.fill();
+          ctx.fillStyle = it.chartType === ChartType.DX ? '#fdba74' : '#7dd3fc';
+          ctx.font = `900 9.5px ${FONT_STACK}`;
+          ctx.textAlign = 'center';
+          ctx.fillText(ctTxt, tx + tileSize - bw / 2 - 3, ty + 10);
+
+          // FC/AP/FDX corner tag
+          const fBadge = it.fcap || (it.sync && ['FS', 'FS+', 'FSD', 'FSD+'].includes(it.sync) ? it.sync : '');
+          if (fBadge) {
+            const fw = Math.max(22, fBadge.length * 7 + 8);
+            roundRectPath(ctx, tx + tileSize - fw - 3, ty + tileSize - 17, fw, 14, 4);
+            ctx.fillStyle = 'rgba(2, 6, 23, 0.86)';
+            ctx.fill();
+            ctx.fillStyle = fBadge.includes('AP') ? '#fde047' : fBadge.includes('FSD') ? '#fb923c' : '#6ee7b7';
+            ctx.font = `900 9.5px ${FONT_STACK}`;
+            ctx.fillText(fBadge, tx + tileSize - fw / 2 - 3, ty + tileSize - 10);
+          }
+          ctx.textAlign = 'left';
+        });
+
+        curY += groupH + 12;
+      }
+    }
+
+    // Footer
+    ctx.textAlign = 'center';
+    ctx.fillStyle = pal.inkMuted;
+    ctx.font = `600 13px ${FONT_STACK}`;
+    ctx.fillText(
+      `maimai B50 Private Userscript · 定數來源：${SOURCE_LABELS[state.activeSource] || 'Local DB'} · 僅供個人瀏覽與分享（不含官方角色素材）`,
+      W / 2,
+      H - 26
+    );
+    ctx.textAlign = 'left';
+    return canvas;
+  }
+
+  async function generateB50PosterCanvas(d, profile, region, gameVer, theme, onProgress) {
+    const pal = getPosterPalette(theme);
+    const b35 = (d.oldRecords || []).slice(0, d.oldTopCount);
+    const b15 = (d.newRecords || []).slice(0, d.newTopCount);
+    const allB50 = b35.concat(b15);
+
+    const W = 1520;
+    const padX = 36;
+    const cols = 5;
+    const gap = 12;
+    const cardW = Math.floor((W - padX * 2 - gap * (cols - 1)) / cols);
+    const cardH = 104;
+    const rows35 = Math.max(1, Math.ceil(b35.length / cols));
+    const rows15 = Math.max(1, Math.ceil(b15.length / cols));
+    const headerH = 166;
+    const secHeadH = 44;
+    const secGap = 24;
+    const analysisH = 340;
+    const footerH = 54;
+    const H =
+      headerH +
+      secHeadH +
+      rows35 * cardH +
+      Math.max(0, rows35 - 1) * gap +
+      secGap +
+      secHeadH +
+      rows15 * cardH +
+      Math.max(0, rows15 - 1) * gap +
+      secGap +
+      secHeadH +
+      analysisH +
+      footerH;
+
+    const entries = allB50.map((r) => ({
+      key: getSongKey(r.songName, r.genre, r.chartType, r.difficulty),
+      coverUrls: r.coverUrls,
+    }));
+    const imgMap = await loadImagesPool(entries, 8, onProgress);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('瀏覽器唔支援 Canvas 2D');
+    ctx.textBaseline = 'middle';
+
+    paintPosterBackground(ctx, W, H, pal);
+
+    // Header
+    roundRectPath(ctx, padX, 24, W - padX * 2, 128, 24);
+    ctx.fillStyle = pal.panelBg;
+    ctx.fill();
+    ctx.strokeStyle = pal.panelBorder;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Accent strip
+    ctx.save();
+    roundRectPath(ctx, padX, 24, W - padX * 2, 128, 24);
+    ctx.clip();
+    const strip = ctx.createLinearGradient(padX, 24, W - padX, 24);
+    strip.addColorStop(0, '#38bdf8');
+    strip.addColorStop(0.5, '#a855f7');
+    strip.addColorStop(1, '#f472b6');
+    ctx.fillStyle = strip;
+    ctx.fillRect(padX, 24, W - padX * 2, 7);
+    ctx.restore();
+
+    const playerName = profile?.playerName || 'Player';
+    const official = typeof profile?.officialRating === 'number' ? profile.officialRating : null;
+    const diffStr = official !== null ? `${d.total - official >= 0 ? '+' : ''}${d.total - official}` : '-';
+    const avg35 = b35.length ? (d.oldSum / b35.length).toFixed(1) : '-';
+    const avg15 = b15.length ? (d.newSum / b15.length).toFixed(1) : '-';
+
+    ctx.fillStyle = pal.accentA;
+    ctx.font = `900 14px ${FONT_STACK}`;
+    ctx.fillText(`MAIMAI DX BEST 50 · ${region === 'jp' ? 'JP 日本版' : 'INTL 國際版'} · ${getVersionName(gameVer)}`, padX + 28, 56);
+
+    ctx.fillStyle = pal.ink;
+    ctx.font = `900 34px ${FONT_STACK}`;
+    ctx.fillText(truncateCanvasText(ctx, playerName, 540), padX + 28, 96);
+
+    ctx.fillStyle = pal.inkMuted;
+    ctx.font = `600 14px ${FONT_STACK}`;
+    ctx.fillText(
+      `公式 Rating：${official !== null ? official : 'N/A'}（差值 ${diffStr}） · ${new Date().toISOString().slice(0, 10)}`,
+      padX + 28,
+      128
+    );
+
+    // Big Rating Box on Right
+    const rBoxW = 470;
+    const rBoxX = W - padX - rBoxW - 22;
+    roundRectPath(ctx, rBoxX, 42, rBoxW, 92, 18);
+    const rg = ctx.createLinearGradient(rBoxX, 42, rBoxX + rBoxW, 134);
+    rg.addColorStop(0, pal.isDark ? 'rgba(56,189,248,0.22)' : 'rgba(14,165,233,0.14)');
+    rg.addColorStop(1, pal.isDark ? 'rgba(244,114,182,0.22)' : 'rgba(236,72,153,0.14)');
+    ctx.fillStyle = rg;
+    ctx.fill();
+    ctx.strokeStyle = pal.panelBorder;
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    ctx.fillStyle = pal.inkMuted;
+    ctx.font = `800 13px ${FONT_STACK}`;
+    ctx.fillText('TOTAL RATING', rBoxX + 22, 64);
+    ctx.fillStyle = pal.ink;
+    ctx.font = `900 46px ${FONT_STACK}`;
+    ctx.fillText(String(d.total), rBoxX + 22, 104);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = pal.accentA;
+    ctx.font = `800 17px ${FONT_STACK}`;
+    ctx.fillText(`B35  ${d.oldSum}  (均 ${avg35} / 底 ${d.oldFloor})`, rBoxX + rBoxW - 20, 72);
+    ctx.fillStyle = pal.accentB;
+    ctx.fillText(`B15  ${d.newSum}  (均 ${avg15} / 底 ${d.newFloor})`, rBoxX + rBoxW - 20, 104);
+    ctx.textAlign = 'left';
+
+    const drawSectionHead = (title, sub, y, accentColor) => {
+      roundRectPath(ctx, padX, y + 6, 8, 26, 4);
+      ctx.fillStyle = accentColor;
+      ctx.fill();
+      ctx.fillStyle = pal.ink;
+      ctx.font = `900 22px ${FONT_STACK}`;
+      ctx.fillText(title, padX + 18, y + 19);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = pal.inkMuted;
+      ctx.font = `700 14px ${FONT_STACK}`;
+      ctx.fillText(sub, W - padX, y + 19);
+      ctx.textAlign = 'left';
+    };
+
+    const drawSongGrid = (list, startY) => {
+      if (!list.length) {
+        roundRectPath(ctx, padX, startY, W - padX * 2, cardH, 14);
+        ctx.fillStyle = pal.panelBg;
+        ctx.fill();
+        ctx.textAlign = 'center';
+        ctx.fillStyle = pal.inkMuted;
+        ctx.font = `700 18px ${FONT_STACK}`;
+        ctx.fillText('暫無紀錄', W / 2, startY + cardH / 2);
+        ctx.textAlign = 'left';
+        return;
+      }
+      list.forEach((r, idx) => {
+        const row = Math.floor(idx / cols);
+        const col = idx % cols;
+        const x = padX + col * (cardW + gap);
+        const y = startY + row * (cardH + gap);
+        const diffCol = DIFF_COLORS[r.difficulty] || '#a855f7';
+        const k = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+        const img = imgMap.get(k);
+
+        roundRectPath(ctx, x, y, cardW, cardH, 14);
+        ctx.fillStyle = pal.cardBg;
+        ctx.fill();
+        ctx.strokeStyle = pal.cardBorder;
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+
+        // Left difficulty bar
+        ctx.save();
+        roundRectPath(ctx, x, y, cardW, cardH, 14);
+        ctx.clip();
+        ctx.fillStyle = diffCol;
+        ctx.fillRect(x, y, 5, cardH);
+        ctx.restore();
+
+        // Cover
+        drawRoundedCover(ctx, img, x + 11, y + 11, 82, 82, 9, pal.tilePh);
+
+        // Right meta area
+        const rx = x + 102;
+        const rw = cardW - 112;
+
+        // Top badges line
+        ctx.fillStyle = pal.inkMuted;
+        ctx.font = `900 12px ${FONT_STACK}`;
+        ctx.fillText(`#${idx + 1}`, rx, y + 20);
+
+        let bx = rx + (idx + 1 >= 10 ? 30 : 23);
+        const drawMiniBadge = (txt, bg, fg) => {
+          ctx.font = `900 10px ${FONT_STACK}`;
+          const tw = ctx.measureText(txt).width + 10;
+          roundRectPath(ctx, bx, y + 11, tw, 17, 4);
+          ctx.fillStyle = bg;
+          ctx.fill();
+          ctx.fillStyle = fg;
+          ctx.textAlign = 'center';
+          ctx.fillText(txt, bx + tw / 2, y + 19.5);
+          ctx.textAlign = 'left';
+          bx += tw + 4;
+        };
+        drawMiniBadge(
+          r.chartType === ChartType.DX ? 'DX' : 'STD',
+          r.chartType === ChartType.DX ? '#ea580c' : '#0284c7',
+          '#ffffff'
+        );
+        drawMiniBadge(DIFF_SHORT[r.difficulty], diffCol, '#ffffff');
+        drawMiniBadge(
+          `${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}`,
+          pal.isDark ? '#334155' : '#e2e8f0',
+          pal.ink
+        );
+
+        const pcEntry = state.mode !== 'friend' ? getPlayCountEntry(r) : null;
+        if (pcEntry) {
+          ctx.textAlign = 'right';
+          ctx.fillStyle = pal.accentA;
+          ctx.font = `800 10.5px ${FONT_STACK}`;
+          ctx.fillText(`${pcEntry[0]}次`, x + cardW - 10, y + 20);
+          ctx.textAlign = 'left';
+        }
+
+        // Song title
+        ctx.fillStyle = pal.ink;
+        ctx.font = `800 14.5px ${FONT_STACK}`;
+        ctx.fillText(truncateCanvasText(ctx, r.songName, rw), rx, y + 48);
+
+        // Achievement + Rank + FC/AP
+        ctx.fillStyle = pal.inkSub;
+        ctx.font = `800 12.5px ${FONT_STACK}`;
+        ctx.fillText(`${r.achievement.toFixed(4)}%`, rx, y + 73);
+
+        const rkCol =
+          r.achievement >= 100.5 ? '#ec4899' : r.achievement >= 100.0 ? '#0284c7' : r.achievement >= 99.0 ? '#ea580c' : pal.inkSub;
+        ctx.fillStyle = rkCol;
+        ctx.font = `900 11.5px ${FONT_STACK}`;
+        const fcTxt = [r.rankTitle, r.fcap, r.sync && ['FS', 'FS+', 'FSD', 'FSD+'].includes(r.sync) ? r.sync : '']
+          .filter(Boolean)
+          .join(' · ');
+        ctx.fillText(truncateCanvasText(ctx, fcTxt, rw - 54), rx, y + 91);
+
+        // Rating big number right
+        ctx.textAlign = 'right';
+        ctx.fillStyle = pal.accentA;
+        ctx.font = `900 22px ${FONT_STACK}`;
+        ctx.fillText(String(r.intRating), x + cardW - 10, y + 78);
+        if (r.apBonus) {
+          ctx.fillStyle = '#eab308';
+          ctx.font = `900 10px ${FONT_STACK}`;
+          ctx.fillText('+1 AP', x + cardW - 10, y + 94);
+        }
+        ctx.textAlign = 'left';
+      });
+    };
+
+    let curY = headerH;
+    drawSectionHead(
+      '01. BEST 35（舊曲）',
+      `合計 ${d.oldSum} · 平均 ${avg35} · 門檻 ${d.oldFloor}`,
+      curY,
+      pal.accentA
+    );
+    curY += secHeadH;
+    drawSongGrid(b35, curY);
+    curY += rows35 * cardH + Math.max(0, rows35 - 1) * gap + secGap;
+
+    drawSectionHead(
+      '02. BEST 15（新曲）',
+      `合計 ${d.newSum} · 平均 ${avg15} · 門檻 ${d.newFloor}`,
+      curY,
+      pal.accentB
+    );
+    curY += secHeadH;
+    drawSongGrid(b15, curY);
+    curY += rows15 * cardH + Math.max(0, rows15 - 1) * gap + secGap;
+
+    // 03. ANALYSIS
+    drawSectionHead('03. ANALYSIS（B50 組成分析）', 'Rating 分布 · 達成結構 · 配置雷達', curY, pal.accentC);
+    curY += secHeadH;
+
+    const panelGap = 16;
+    const p1W = 480;
+    const p2W = 540;
+    const p3W = W - padX * 2 - p1W - p2W - panelGap * 2;
+    const drawAnalysisPanel = (px, pw, title) => {
+      roundRectPath(ctx, px, curY, pw, analysisH, 18);
+      ctx.fillStyle = pal.panelBg;
+      ctx.fill();
+      ctx.strokeStyle = pal.panelBorder;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+      ctx.fillStyle = pal.ink;
+      ctx.font = `900 16px ${FONT_STACK}`;
+      ctx.fillText(title, px + 20, curY + 28);
+    };
+
+    // Panel 1: Rating Distribution Bars (B35 + B15)
+    const p1X = padX;
+    drawAnalysisPanel(p1X, p1W, 'Rating 分布（B35 藍 / B15 粉）');
+    const cX = p1X + 46;
+    const cY = curY + 56;
+    const cW = p1W - 66;
+    const cH = analysisH - 102;
+    const rts = allB50.map((r) => r.intRating);
+    const minRt = rts.length ? Math.floor(Math.min(...rts) / 10) * 10 : 0;
+    const maxRt = rts.length ? Math.ceil((Math.max(...rts) + 1) / 10) * 10 : 100;
+    const span = Math.max(10, maxRt - minRt);
+    ctx.strokeStyle = pal.gridLine;
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const gy = cY + (cH * i) / 4;
+      ctx.beginPath();
+      ctx.moveTo(cX, gy);
+      ctx.lineTo(cX + cW, gy);
+      ctx.stroke();
+      const val = Math.round(maxRt - (span * i) / 4);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = pal.inkMuted;
+      ctx.font = `700 11px ${FONT_STACK}`;
+      ctx.fillText(String(val), cX - 8, gy);
+    }
+    ctx.textAlign = 'left';
+    if (allB50.length) {
+      const barAreaW = cW / 2 - 6;
+      const drawSeries = (arr, startX, color, lbl) => {
+        if (!arr.length) return;
+        const bw = Math.max(2, barAreaW / arr.length - 1);
+        arr.forEach((r, i) => {
+          const norm = Math.max(0.05, Math.min(1, (r.intRating - minRt) / span));
+          const bh = norm * cH;
+          ctx.fillStyle = color;
+          ctx.fillRect(startX + i * (barAreaW / arr.length), cY + cH - bh, bw, bh);
+        });
+        ctx.textAlign = 'center';
+        ctx.fillStyle = pal.inkMuted;
+        ctx.font = `800 11.5px ${FONT_STACK}`;
+        ctx.fillText(lbl, startX + barAreaW / 2, cY + cH + 20);
+        ctx.textAlign = 'left';
+      };
+      drawSeries(b35, cX, pal.accentA, `B35 (${b35.length} 首)`);
+      drawSeries(b15, cX + cW / 2 + 6, pal.accentB, `B15 (${b15.length} 首)`);
+    }
+
+    // Panel 2: Stacked Bars (Rank / Combo / Sync / DX Star)
+    const p2X = p1X + p1W + panelGap;
+    drawAnalysisPanel(p2X, p2W, '評價 / 連擊 / 同步 / DX 星分布');
+    const drawStackedRow = (label, segments, ry) => {
+      const total = segments.reduce((s, x) => s + x.count, 0);
+      ctx.fillStyle = pal.inkSub;
+      ctx.font = `800 13px ${FONT_STACK}`;
+      ctx.fillText(label, p2X + 20, ry + 10);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = pal.inkMuted;
+      ctx.font = `700 12px ${FONT_STACK}`;
+      ctx.fillText(`${total} 首`, p2X + p2W - 20, ry + 10);
+      ctx.textAlign = 'left';
+
+      const bx = p2X + 20;
+      const bw = p2W - 40;
+      const bh = 22;
+      roundRectPath(ctx, bx, ry + 22, bw, bh, 7);
+      ctx.fillStyle = pal.trackBg;
+      ctx.fill();
+      if (total > 0) {
+        ctx.save();
+        roundRectPath(ctx, bx, ry + 22, bw, bh, 7);
+        ctx.clip();
+        let sx = bx;
+        segments.forEach((seg) => {
+          if (seg.count <= 0) return;
+          const sw = (seg.count / total) * bw;
+          ctx.fillStyle = seg.color;
+          ctx.fillRect(sx, ry + 22, sw + 0.5, bh);
+          if (sw >= 26) {
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#0f172a';
+            ctx.font = `900 10.5px ${FONT_STACK}`;
+            ctx.fillText(String(seg.count), sx + sw / 2, ry + 33);
+          }
+          sx += sw;
+        });
+        ctx.restore();
+        ctx.textAlign = 'left';
+      }
+      // Compact legend
+      let lx = bx;
+      segments.forEach((seg) => {
+        if (seg.count <= 0) return;
+        const txt = `${seg.label} ${seg.count}`;
+        ctx.font = `700 11px ${FONT_STACK}`;
+        const tw = ctx.measureText(txt).width + 18;
+        if (lx + tw > p2X + p2W - 18) return;
+        ctx.fillStyle = seg.color;
+        ctx.beginPath();
+        ctx.arc(lx + 4, ry + 54, 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = pal.inkMuted;
+        ctx.fillText(txt, lx + 12, ry + 54);
+        lx += tw;
+      });
+    };
+
+    const countBy = (fn) => {
+      const m = new Map();
+      allB50.forEach((r) => {
+        const k = fn(r);
+        m.set(k, (m.get(k) || 0) + 1);
+      });
+      return m;
+    };
+    const rkM = countBy((r) =>
+      r.achievement >= 100.5 ? 'SSS+' : r.achievement >= 100 ? 'SSS' : r.achievement >= 99.5 ? 'SS+' : r.achievement >= 99 ? 'SS' : r.achievement >= 97 ? 'S/S+' : '他'
+    );
+    drawStackedRow(
+      'Rank 評價',
+      [
+        { label: 'SSS+', count: rkM.get('SSS+') || 0, color: '#f472b6' },
+        { label: 'SSS', count: rkM.get('SSS') || 0, color: '#38bdf8' },
+        { label: 'SS+', count: rkM.get('SS+') || 0, color: '#fb923c' },
+        { label: 'SS', count: rkM.get('SS') || 0, color: '#fbbf24' },
+        { label: 'S/S+', count: rkM.get('S/S+') || 0, color: '#fde047' },
+        { label: '其他', count: rkM.get('他') || 0, color: '#94a3b8' },
+      ],
+      curY + 54
+    );
+
+    const fcM = countBy((r) => r.fcap || '無');
+    drawStackedRow(
+      'Combo 連擊',
+      [
+        { label: 'AP+', count: fcM.get('AP+') || 0, color: '#fde047' },
+        { label: 'AP', count: fcM.get('AP') || 0, color: '#facc15' },
+        { label: 'FC+', count: fcM.get('FC+') || 0, color: '#34d399' },
+        { label: 'FC', count: fcM.get('FC') || 0, color: '#6ee7b7' },
+        { label: '無', count: fcM.get('無') || 0, color: '#94a3b8' },
+      ],
+      curY + 124
+    );
+
+    const syM = countBy((r) => r.sync || '無');
+    drawStackedRow(
+      'Sync 同步',
+      [
+        { label: 'FSD+', count: syM.get('FSD+') || 0, color: '#f472b6' },
+        { label: 'FSD', count: syM.get('FSD') || 0, color: '#fb923c' },
+        { label: 'FS+', count: syM.get('FS+') || 0, color: '#38bdf8' },
+        { label: 'FS', count: syM.get('FS') || 0, color: '#7dd3fc' },
+        { label: 'SYNC', count: syM.get('SYNC') || 0, color: '#a78bfa' },
+        { label: '無', count: syM.get('無') || 0, color: '#94a3b8' },
+      ],
+      curY + 194
+    );
+
+    const dxStats = computeDxStarStats(allB50);
+    if (dxStats.totalWithDx > 0) {
+      drawStackedRow(
+        'DX 星星',
+        DX_STAR_DEFS.filter((def) => def.stars >= 1).map((def) => ({
+          label: `✦${def.stars}`,
+          count: dxStats.counts[def.stars] || 0,
+          color: def.color,
+        })).concat([{ label: '無', count: dxStats.counts[0] || 0, color: '#64748b' }]),
+        curY + 264
+      );
+    } else {
+      ctx.fillStyle = pal.inkMuted;
+      ctx.font = `700 12.5px ${FONT_STACK}`;
+      ctx.fillText('DX 星星：目前檢視數據未包含 DX Score（例如好友模式）', p2X + 20, curY + 292);
+    }
+
+    // Panel 3: Pattern Tag Radar Hexagon
+    const p3X = p2X + p2W + panelGap;
+    drawAnalysisPanel(p3X, p3W, '配置標籤雷達（Top 6）');
+    const tagStats = computeTagStats(allB50, state.dxrMeta)
+      .slice()
+      .sort((a, b) => b.count - a.count || b.avgAchv - a.avgAchv)
+      .slice(0, 6);
+    if (tagStats.length < 3) {
+      ctx.textAlign = 'center';
+      ctx.fillStyle = pal.inkMuted;
+      ctx.font = `700 14px ${FONT_STACK}`;
+      ctx.fillText(
+        state.dxrMeta ? 'B50 配對到少於 3 個配置標籤' : '未載入 DXRating 標籤資料',
+        p3X + p3W / 2,
+        curY + analysisH / 2 - 8
+      );
+      ctx.font = `600 12px ${FONT_STACK}`;
+      ctx.fillText(
+        state.dxrMeta ? '需要更多高難度標籤譜面先可畫雷達圖' : '喺面板撳「🏷️ 載入標籤/別名」後再匯出即可顯示',
+        p3X + p3W / 2,
+        curY + analysisH / 2 + 18
+      );
+      ctx.textAlign = 'left';
+    } else {
+      const cx = p3X + p3W / 2;
+      const cy = curY + analysisH / 2 + 14;
+      const maxR = Math.min(p3W, analysisH - 80) * 0.36;
+      const n = tagStats.length;
+      const ang = (i) => -Math.PI / 2 + (Math.PI * 2 * i) / n;
+
+      // Concentric rings
+      for (let ring = 1; ring <= 4; ring++) {
+        const rr = (maxR * ring) / 4;
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const px = cx + Math.cos(ang(i)) * rr;
+          const py = cy + Math.sin(ang(i)) * rr;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.closePath();
+        ctx.strokeStyle = pal.gridLine;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      // Spokes
+      for (let i = 0; i < n; i++) {
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(ang(i)) * maxR, cy + Math.sin(ang(i)) * maxR);
+        ctx.stroke();
+      }
+      // Data polygon (scale 96.5% -> 101.0%)
+      const minA = Math.min(96.5, ...tagStats.map((t) => t.avgAchv - 0.5));
+      const maxA = 101.0;
+      ctx.beginPath();
+      tagStats.forEach((t, i) => {
+        const ratio = Math.max(0.18, Math.min(1, (t.avgAchv - minA) / (maxA - minA)));
+        const px = cx + Math.cos(ang(i)) * maxR * ratio;
+        const py = cy + Math.sin(ang(i)) * maxR * ratio;
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.closePath();
+      ctx.fillStyle = pal.isDark ? 'rgba(56, 189, 248, 0.30)' : 'rgba(14, 165, 233, 0.25)';
+      ctx.fill();
+      ctx.strokeStyle = pal.accentA;
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+
+      // Dots + labels
+      tagStats.forEach((t, i) => {
+        const ratio = Math.max(0.18, Math.min(1, (t.avgAchv - minA) / (maxA - minA)));
+        const dx = cx + Math.cos(ang(i)) * maxR * ratio;
+        const dy = cy + Math.sin(ang(i)) * maxR * ratio;
+        ctx.fillStyle = pal.accentB;
+        ctx.beginPath();
+        ctx.arc(dx, dy, 4, 0, Math.PI * 2);
+        ctx.fill();
+
+        const lx = cx + Math.cos(ang(i)) * (maxR + 30);
+        const ly = cy + Math.sin(ang(i)) * (maxR + 24);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = pal.ink;
+        ctx.font = `800 12px ${FONT_STACK}`;
+        ctx.fillText(truncateCanvasText(ctx, t.name, 96), lx, ly - 7);
+        ctx.fillStyle = pal.accentA;
+        ctx.font = `700 11px ${FONT_STACK}`;
+        ctx.fillText(`${t.avgAchv.toFixed(2)}%`, lx, ly + 8);
+      });
+      ctx.textAlign = 'left';
+    }
+
+    // Footer
+    ctx.textAlign = 'center';
+    ctx.fillStyle = pal.inkMuted;
+    ctx.font = `600 13px ${FONT_STACK}`;
+    ctx.fillText(
+      `Generated privately by maimai B50 Private Userscript · 定數來源：${SOURCE_LABELS[state.activeSource] || 'Local DB'} · 僅供個人瀏覽與分享（不含官方角色素材）`,
+      W / 2,
+      H - 22
+    );
+    ctx.textAlign = 'left';
+    return canvas;
+  }
+
+  function closePosterPreview() {
+    if (state.posterUrl) {
+      try {
+        URL.revokeObjectURL(state.posterUrl);
+      } catch {}
+    }
+    state.posterUrl = '';
+    state.posterBlob = null;
+    state.posterOpen = false;
+    $posterBackdrop.classList.remove('open');
+    $posterCard.innerHTML = '';
+  }
+
+  function openPosterPreview(blob, title, fileName, width, height) {
+    if (state.posterUrl) {
+      try {
+        URL.revokeObjectURL(state.posterUrl);
+      } catch {}
+    }
+    const url = URL.createObjectURL(blob);
+    state.posterUrl = url;
+    state.posterBlob = blob;
+    state.posterTitle = title;
+    state.posterFileName = fileName;
+    state.posterOpen = true;
+    const canShareFiles = (() => {
+      try {
+        if (!navigator.share || !navigator.canShare || typeof File === 'undefined') return false;
+        return navigator.canShare({ files: [new File([blob], fileName, { type: 'image/png' })] });
+      } catch {
+        return false;
+      }
+    })();
+
+    $posterCard.innerHTML = `
+      <div class="poster-head">
+        <div>
+          <div style="font-size:15px;font-weight:900;color:#f8fafc">${esc(title)}</div>
+          <div class="meta">${width} × ${height} px · ${(blob.size / 1024).toFixed(0)} KB · PNG</div>
+        </div>
+        <button type="button" class="btn" id="btn-poster-close">× 關閉</button>
+      </div>
+      <div class="poster-body">
+        <img src="${esc(url)}" alt="${esc(title)}" />
+      </div>
+      <div class="poster-foot">
+        <span class="meta" style="margin-right:auto">iPhone／iPad 提示：可撳「分享」存到相片，或者直接長按圖片儲存。</span>
+        ${canShareFiles ? '<button type="button" class="btn btn-primary" id="btn-poster-share">📤 分享 / 存相簿</button>' : ''}
+        <button type="button" class="btn ${canShareFiles ? '' : 'btn-primary'}" id="btn-poster-dl">⬇ 下載 PNG</button>
+      </div>
+    `;
+    $posterBackdrop.classList.add('open');
+
+    const $close = shadow.getElementById('btn-poster-close');
+    if ($close) $close.onclick = () => closePosterPreview();
+    const $dl = shadow.getElementById('btn-poster-dl');
+    if ($dl) {
+      $dl.onclick = () => {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = fileName;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        showToast('已觸發 PNG 下載（iOS 若無反應請長按圖片儲存）');
+      };
+    }
+    const $share = shadow.getElementById('btn-poster-share');
+    if ($share) {
+      $share.onclick = async () => {
+        try {
+          const file = new File([blob], fileName, { type: 'image/png' });
+          await navigator.share({ files: [file], title });
+        } catch (err) {
+          if (err && err.name !== 'AbortError') showToast('分享失敗，請直接長按圖片儲存');
+        }
+      };
+    }
+  }
+
+  async function triggerB50PosterExport() {
+    if (state.posterGenerating) return;
+    const isFriendMode = state.mode === 'friend' && Boolean(state.selectedFriend);
+    const d = isFriendMode ? state.friendRatingData : state.ratingData;
+    if (!d || !d.newRecords) {
+      showToast('請先擷取成績數據');
+      return;
+    }
+    const activeProfile = isFriendMode
+      ? { playerName: state.selectedFriend.name, officialRating: state.selectedFriend.officialRating }
+      : state.profile;
+    state.posterGenerating = true;
+    const $btn = shadow.getElementById('btn-exp-b50-png');
+    if ($btn) {
+      $btn.disabled = true;
+      $btn.textContent = '產生圖片中...';
+    }
+    try {
+      const canvas = await generateB50PosterCanvas(
+        d,
+        activeProfile,
+        state.region,
+        state.gameVer,
+        state.posterTheme,
+        (done, total) => {
+          if ($btn) $btn.textContent = `載入封面 ${done}/${total}`;
+        }
+      );
+      const blob = await canvasToPngBlob(canvas);
+      const safeName = String(activeProfile?.playerName || 'player').replace(/[^\w\u4e00-\u9fff-]+/g, '_');
+      const fileName = `maimai-b50-${safeName}-${new Date().toISOString().slice(0, 10)}.png`;
+      openPosterPreview(blob, `${activeProfile?.playerName || 'Player'} 的 B50 分析圖`, fileName, canvas.width, canvas.height);
+    } catch (err) {
+      console.error('[B50 Private] poster export error:', err);
+      showToast(`圖片生成失敗：${err?.message || err}`);
+    } finally {
+      state.posterGenerating = false;
+      if ($btn) {
+        $btn.disabled = false;
+        $btn.textContent = '🖼️ 匯出 B50 圖';
+      }
+    }
+  }
+
+  async function triggerLevelBoardExport(bucket) {
+    if (state.posterGenerating) return;
+    const isFriendMode = state.mode === 'friend' && Boolean(state.selectedFriend);
+    const d = isFriendMode ? state.friendRatingData : state.ratingData;
+    if (!d || !d.newRecords || !state.baseDb) {
+      showToast('請先擷取成績並載入歌曲定數庫');
+      return;
+    }
+    const activeProfile = isFriendMode
+      ? { playerName: state.selectedFriend.name, officialRating: state.selectedFriend.officialRating }
+      : state.profile;
+    const allRecords = d.newRecords.concat(d.oldRecords);
+    const boardData = buildLevelBoardData(state.baseDb, allRecords, state.region, state.gameVer, bucket);
+    state.posterGenerating = true;
+    const $btn = shadow.getElementById('btn-exp-board-png');
+    if ($btn) {
+      $btn.disabled = true;
+      $btn.textContent = '產生圖片中...';
+    }
+    try {
+      const canvas = await generateLevelBoardCanvas(
+        boardData,
+        activeProfile,
+        state.region,
+        state.gameVer,
+        state.posterTheme,
+        (done, total) => {
+          if ($btn) $btn.textContent = `載入封面 ${done}/${total}`;
+        }
+      );
+      const blob = await canvasToPngBlob(canvas);
+      const fileName = `maimai-lv${String(bucket).replace('+', 'plus')}-${new Date().toISOString().slice(0, 10)}.png`;
+      openPosterPreview(blob, `LEVEL ${bucket} 定數完成表`, fileName, canvas.width, canvas.height);
+    } catch (err) {
+      console.error('[B50 Private] board export error:', err);
+      showToast(`完成表生成失敗：${err?.message || err}`);
+    } finally {
+      state.posterGenerating = false;
+      if ($btn) {
+        $btn.disabled = false;
+        $btn.textContent = '🖼️ 匯出此等級圖';
+      }
+    }
   }
 
   function renderDetailModal() {
@@ -4274,6 +5906,76 @@
     </div>`;
   }
 
+  function renderUnplayedCard(r, displayIdx) {
+    const color = DIFF_COLORS[r.difficulty] || '#a855f7';
+    const ctBadge =
+      r.chartType === ChartType.DX
+        ? '<span class="badge badge-dx">DX</span>'
+        : '<span class="badge badge-std">STD</span>';
+    const estBadge = r.isEstimated
+      ? '<span class="badge badge-est" title="暫無精確官方定數，以等級下限估算">估算~</span>'
+      : '';
+    const recKey = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+    displayedRecordsMap.set(recKey, r);
+    const meta = getSheetMetaForRecord(r);
+    const tagPillsHtml =
+      meta && meta.tags.length
+        ? `<div class="tag-row">${meta.tags
+            .slice(0, 2)
+            .map((t) => `<span class="tag-pill" style="--tag-color:${esc(t.color)}">${esc(t.name)}</span>`)
+            .join('')}</div>`
+        : '';
+    return `<div class="song-card" role="button" tabindex="0" data-detail-key="${esc(recKey)}" style="--diff-color:${color}" title="點擊睇譜面詳情（${esc(r.songName)}）">
+      ${renderCoverHtml(r, false)}
+      <div class="card-main">
+        <div class="card-top">
+          <span class="card-rank">#${displayIdx} 未玩</span>
+          <div class="badges">
+            ${ctBadge}
+            <span class="badge badge-diff">${esc(DIFF_SHORT[r.difficulty])}</span>
+            <span class="badge" style="background:#0f172a;color:#cbd5e1;border:1px solid #334155">${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</span>
+            ${estBadge}
+          </div>
+        </div>
+        <div class="card-name" title="${esc(r.songName)}">${esc(r.songName)}</div>
+        ${tagPillsHtml}
+        <div class="unplayed-row">
+          <span style="color:#bae6fd;font-weight:800">門檻 ${esc(r.reqRank)} (+${r.floorDelta} R)</span>
+          <span style="color:#fde047;font-weight:900">SSS+ +${r.maxDelta} R</span>
+        </div>
+        <div class="meta" style="margin-top:2px">SSS+ 可達 <b>${r.sssPlusRating}</b> R · 門檻評分 ${r.reqRating} R (${r.reqAchv.toFixed(1)}%)</div>
+      </div>
+    </div>`;
+  }
+
+  function renderUnplayedTable(list) {
+    if (!list.length) {
+      return '<div style="padding:16px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的未玩歌曲。</div>';
+    }
+    const rows = list
+      .map((r, i) => {
+        const recKey = getSongKey(r.songName, r.genre, r.chartType, r.difficulty);
+        displayedRecordsMap.set(recKey, r);
+        const color = DIFF_COLORS[r.difficulty] || '#a855f7';
+        const ctBadge = `<span class="badge ${r.chartType === ChartType.DX ? 'badge-dx' : 'badge-std'}">${esc(getChartTypeName(r.chartType))}</span>`;
+        return `<tr>
+          <td class="num td-idx">${i + 1}</td>
+          <td class="name-col td-name"><button type="button" class="tbl-song-btn" data-detail-key="${esc(recKey)}" title="${esc(r.songName)}">${esc(r.songName)}</button></td>
+          <td class="td-meta">${ctBadge}</td>
+          <td class="td-meta" style="color:${color};font-weight:800">${esc(DIFF_SHORT[r.difficulty])}</td>
+          <td class="num td-lv">${r.level.toFixed(1)}${r.isEstimated ? '~' : ''}</td>
+          <td class="td-target" style="color:#bae6fd;font-weight:800">${esc(r.reqRank)} (${r.reqRating})</td>
+          <td class="num td-delta" style="color:#4ade80;font-weight:800">+${r.floorDelta}</td>
+          <td class="num td-cost" style="color:#fde047;font-weight:800">+${r.maxDelta}</td>
+        </tr>`;
+      })
+      .join('');
+    return `<div class="table-wrap"><table class="b50-tbl is-suggest">
+      <thead><tr><th class="num">#</th><th>歌曲</th><th>類型</th><th>難度</th><th class="num">定數</th><th>最低進榜</th><th class="num">進榜增</th><th class="num">SSS+增</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table></div>`;
+  }
+
   function renderTable(list, isSuggest = false) {
     if (!list.length) {
       return '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的歌曲。</div>';
@@ -4646,6 +6348,11 @@
 
     if (hasValidData && state.tab !== 'friends' && state.tab !== 'arcades') {
       parts.push(`<div class="export-row">
+        <select id="sel-poster-theme" aria-label="B50 分享圖主題">
+          <option value="pastel" ${state.posterTheme === 'pastel' ? 'selected' : ''}>明亮粉彩</option>
+          <option value="dark" ${state.posterTheme === 'dark' ? 'selected' : ''}>深色科技</option>
+        </select>
+        <button type="button" class="btn btn-primary" id="btn-exp-b50-png" ${state.posterGenerating ? 'disabled' : ''}>${state.posterGenerating ? '產生圖片中...' : '🖼️ 匯出 B50 圖'}</button>
         <button type="button" class="btn" id="btn-copy-txt">📋 複製文字版 B50</button>
         <button type="button" class="btn" id="btn-exp-json">⬇ 匯出全部 JSON</button>
         <button type="button" class="btn" id="btn-exp-dxr-top">⬇ 匯出 DXRating.net (B50)</button>
@@ -4715,6 +6422,18 @@
         $view.textContent = state.viewMode === 'cards' ? '☰ 表格' : '⊞ 卡片';
         renderResults();
       };
+    }
+
+    const $posterTheme = shadow.getElementById('sel-poster-theme');
+    if ($posterTheme) {
+      $posterTheme.onchange = (e) => {
+        state.posterTheme = e.target.value;
+        savePrefs({ posterTheme: state.posterTheme });
+      };
+    }
+    const $expB50Png = shadow.getElementById('btn-exp-b50-png');
+    if ($expB50Png) {
+      $expB50Png.onclick = () => triggerB50PosterExport();
     }
 
     const $copyBtn = shadow.getElementById('btn-copy-txt');
@@ -4811,6 +6530,7 @@
         state.pcError = '';
         state.notice = '';
         state.error = '';
+        closePosterPreview();
         closeDetailModal();
         restorePageLevels();
         updateFab();
@@ -4856,6 +6576,7 @@
     const subtabsHtml = `<div class="subtabs">
       <button type="button" class="subtab ${state.statsSubTab === 'plates' ? 'active' : ''}" data-subtab="plates">🏅 名牌板</button>
       <button type="button" class="subtab ${state.statsSubTab === 'matrix' ? 'active' : ''}" data-subtab="matrix">📊 等級矩陣</button>
+      <button type="button" class="subtab ${state.statsSubTab === 'board' ? 'active' : ''}" data-subtab="board">🧩 定數完成表</button>
       <button type="button" class="subtab ${state.statsSubTab === 'dxstars' ? 'active' : ''}" data-subtab="dxstars">✦ DX 星星</button>
       <button type="button" class="subtab ${state.statsSubTab === 'tags' ? 'active' : ''}" data-subtab="tags">🏷️ 配置強弱</button>
     </div>`;
@@ -4984,6 +6705,104 @@
         </table></div>
         <div class="meta" style="margin-top:8px">數字為累積達成張數（例如 SSS+ 同時計入 SSS～S）；全清會顯示綠色。</div>
       </div>`;
+    } else if (state.statsSubTab === 'board') {
+      const lvOpts = state.showLowLevels
+        ? ['15', '14+', '14', '13+', '13', '12+', '12', '11+', '11', '10+', '10', '9+', '9', '8+', '8', '7+', '7']
+        : ['15', '14+', '14', '13+', '13', '12+', '12'];
+      if (!lvOpts.includes(state.boardLevel)) {
+        state.boardLevel = '14';
+      }
+      if (!state.baseDb) {
+        contentHtml = `<div class="alert alert-warn">尚未載入歌曲定數資料庫，請先撳右上角 ⚙️ →「刷新曲庫」後再檢視定數完成表。</div>`;
+      } else {
+        const board = buildLevelBoardData(state.baseDb, allRecords, state.region, state.gameVer, state.boardLevel);
+        const st = board.stats;
+        const pillItems = [
+          { k: 'CLEAR/ALL', v: `${st.clear}/${st.all}` },
+          { k: 'S', v: st.s },
+          { k: 'S+', v: st.sp },
+          { k: 'SS', v: st.ss },
+          { k: 'SS+', v: st.ssp },
+          { k: 'SSS', v: st.sss },
+          { k: 'SSS+', v: st.sssp },
+          { k: 'SYNC', v: st.sync },
+          { k: 'FC', v: st.fc },
+          { k: 'FC+', v: st.fcp },
+          { k: 'AP', v: st.ap },
+          { k: 'AP+', v: st.app },
+          { k: 'FS', v: st.fs },
+          { k: 'FS+', v: st.fsp },
+          { k: 'FDX', v: st.fdx },
+          { k: 'FDX+', v: st.fdxp },
+        ];
+        const pillsHtml = `<div class="board-pills">${pillItems
+          .map((p) => `<div class="board-pill"><span class="board-pill-k">${esc(p.k)}</span><span class="board-pill-v">${esc(p.v)}</span></div>`)
+          .join('')}</div>`;
+        const rowsHtml = board.groups.length
+          ? board.groups
+              .map(
+                (g) => `<div class="board-row">
+                  <div class="board-row-lbl">${esc(g.subLabel)}<div class="meta" style="font-size:10px;margin-top:2px">${g.items.filter((x) => x.achievement >= 100.0).length}/${g.items.length}</div></div>
+                  <div class="board-tiles">${g.items
+                    .map((it) => {
+                      const detailRec = it.rec
+                        ? { ...it.rec, coverUrls: it.coverUrls }
+                        : {
+                            songName: it.songName,
+                            genre: it.genre,
+                            chartType: it.chartType,
+                            difficulty: it.difficulty,
+                            level: it.level,
+                            isEstimated: it.isEstimated,
+                            version: it.debut,
+                            achievement: 0,
+                            fcap: null,
+                            sync: null,
+                            dxscore: null,
+                            coverUrls: it.coverUrls,
+                          };
+                      displayedRecordsMap.set(it.key, detailRec);
+                      const diffCol = DIFF_COLORS[it.difficulty] || '#a855f7';
+                      const rCls = getBoardRankClass(it);
+                      const cu = it.coverUrls || {};
+                      const imgHtml = cu.primary
+                        ? `<img class="cover-img" src="${esc(cu.primary)}"${cu.fallback ? ` data-fb1="${esc(cu.fallback)}"` : ''}${cu.fallback2 ? ` data-fb2="${esc(cu.fallback2)}"` : ''} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none">♪</span>`
+                        : `<span class="cover-ph">♪</span>`;
+                      const ctShort = it.chartType === ChartType.DX ? 'DX' : 'STD';
+                      const fTag = it.fcap || (it.sync && ['FS', 'FS+', 'FSD', 'FSD+'].includes(it.sync) ? it.sync : '');
+                      const tip = `${it.songName} (${DIFF_SHORT[it.difficulty]} ${it.decKey}) · ${it.played ? `${it.achievement.toFixed(4)}% ${it.rankTitle}` : '未玩'}`;
+                      return `<div class="board-tile ${rCls}" role="button" tabindex="0" data-detail-key="${esc(it.key)}" style="--diff-color:${diffCol}" title="${esc(tip)}">
+                        ${imgHtml}
+                        <span class="board-tile-ct ${it.chartType === ChartType.DX ? '' : 'std'}">${ctShort}</span>
+                        <div class="board-tile-scrim">${it.played ? esc(it.rankTitle) : '未玩'}</div>
+                        ${fTag ? `<span class="board-tile-fc ${fTag.includes('AP') ? 'ap' : ''}">${esc(fTag)}</span>` : ''}
+                      </div>`;
+                    })
+                    .join('')}</div>
+                </div>`
+              )
+              .join('')
+          : `<div class="alert alert-warn">目前曲庫喺 LEVEL ${esc(state.boardLevel)} 未有譜面資料。</div>`;
+        contentHtml = `<div class="plate-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <label class="meta" for="sel-board-level">等級：</label>
+              <select id="sel-board-level">${lvOpts.map((lv) => `<option value="${esc(lv)}" ${lv === state.boardLevel ? 'selected' : ''}>LEVEL ${esc(lv)}</option>`).join('')}</select>
+              <label class="toggle-label"><input type="checkbox" id="chk-board-low" ${state.showLowLevels ? 'checked' : ''} /><span>含 7–11+</span></label>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              <select id="sel-board-theme" aria-label="匯出圖片主題">
+                <option value="pastel" ${state.posterTheme === 'pastel' ? 'selected' : ''}>明亮粉彩</option>
+                <option value="dark" ${state.posterTheme === 'dark' ? 'selected' : ''}>深色科技</option>
+              </select>
+              <button type="button" class="btn btn-primary" id="btn-exp-board-png" ${state.posterGenerating ? 'disabled' : ''}>${state.posterGenerating ? '產生圖片中...' : '🖼️ 匯出此等級圖'}</button>
+            </div>
+          </div>
+          ${pillsHtml}
+          ${rowsHtml}
+          <div class="meta" style="margin-top:10px">點擊任何方格可查看譜面詳情與遊玩次數。左側數字為「SSS+／SSS 達成數 ÷ 該定數總數」；匯出 PNG 全程喺本地 Canvas 繪製，無需後端。</div>
+        </div>`;
+      }
     } else if (state.statsSubTab === 'dxstars') {
       const dxStats = computeDxStarStats(allRecords);
       if (!dxStats.totalWithDx) {
@@ -5102,6 +6921,19 @@
     if ($pc) $pc.onchange = (e) => { state.plateMissingCriterion = e.target.value; renderResults(); };
     const $low = shadow.getElementById('chk-low-lv');
     if ($low) $low.onchange = (e) => { state.showLowLevels = e.target.checked; renderResults(); };
+    const $bLv = shadow.getElementById('sel-board-level');
+    if ($bLv) $bLv.onchange = (e) => { state.boardLevel = e.target.value; renderResults(); };
+    const $bLow = shadow.getElementById('chk-board-low');
+    if ($bLow) $bLow.onchange = (e) => { state.showLowLevels = e.target.checked; renderResults(); };
+    const $bTheme = shadow.getElementById('sel-board-theme');
+    if ($bTheme) {
+      $bTheme.onchange = (e) => {
+        state.posterTheme = e.target.value;
+        savePrefs({ posterTheme: state.posterTheme });
+      };
+    }
+    const $bExp = shadow.getElementById('btn-exp-board-png');
+    if ($bExp) $bExp.onclick = () => triggerLevelBoardExport(state.boardLevel);
     const $stLoad = shadow.getElementById('btn-stats-load-meta');
     if ($stLoad) $stLoad.onclick = () => ensureDxrMeta(false);
   }
@@ -5648,32 +7480,101 @@
             b.target.delta - a.target.delta ||
             b.level - a.level
         );
-      const newSug = sortSug(d.newCandidates);
-      const oldSug = sortSug(d.oldCandidates);
+      const filterAndSortUnplayed = (arr) => {
+        const q = state.search.trim().toLowerCase();
+        const df = state.diffFilter;
+        const filtered = (arr || []).filter((r) => {
+          if (df !== 'all' && String(r.difficulty) !== df) return false;
+          if (q) {
+            const hitName = r.songName.toLowerCase().includes(q);
+            let hitAlias = false;
+            if (!hitName && state.dxrMeta && state.dxrMeta.aliasesBySong) {
+              const aliases = state.dxrMeta.aliasesBySong[normalizeSongName(r.songName)];
+              if (Array.isArray(aliases)) {
+                hitAlias = aliases.some((a) => String(a).toLowerCase().includes(q));
+              }
+            }
+            if (!hitName && !hitAlias) return false;
+          }
+          return true;
+        });
+        if (state.unplayedSort === 'potential') {
+          filtered.sort((a, b) => b.maxDelta - a.maxDelta || a.level - b.level || a.difficulty - b.difficulty);
+        } else {
+          filtered.sort((a, b) => a.level - b.level || b.maxDelta - a.maxDelta || a.difficulty - b.difficulty);
+        }
+        return filtered;
+      };
+      const newSug = sortSug(d.newCandidates || []);
+      const oldSug = sortSug(d.oldCandidates || []);
+      const newUnplayed = filterAndSortUnplayed(d.unplayedNewCandidates || []);
+      const oldUnplayed = filterAndSortUnplayed(d.unplayedOldCandidates || []);
+      const newFloor = typeof d.newFloor === 'number' ? d.newFloor : 0;
+      const oldFloor = typeof d.oldFloor === 'number' ? d.oldFloor : 0;
+
       out.push(`<div class="section-head">
         <span class="section-title">新曲 B15 推分建議（性價比前 25 首）</span>
-        <span class="section-sub">依「升分 ÷ 差距」排序</span>
+        <span class="section-sub">已玩歌曲 · 依「升分 ÷ 差距」排序</span>
       </div>`);
       out.push(
         state.viewMode === 'cards'
           ? newSug.length
             ? `<div class="cards-grid">${newSug.map((r, i) => renderSuggestCard(r, r.rankNo || i + 1)).join('')}</div>`
-            : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的歌曲。</div>'
+            : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的已玩歌曲。</div>'
           : renderTable(newSug, true)
       );
       out.push(`<div class="section-head" style="margin-top:16px">
         <span class="section-title">舊曲 B35 推分建議（性價比前 25 首）</span>
-        <span class="section-sub">依「升分 ÷ 差距」排序</span>
+        <span class="section-sub">已玩歌曲 · 依「升分 ÷ 差距」排序</span>
       </div>`);
       out.push(
         state.viewMode === 'cards'
           ? oldSug.length
             ? `<div class="cards-grid">${oldSug.map((r, i) => renderSuggestCard(r, r.rankNo || i + 1)).join('')}</div>`
-            : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的歌曲。</div>'
+            : '<div style="padding:18px;text-align:center;color:#94a3b8;font-size:12px;">沒有符合條件的已玩歌曲。</div>'
           : renderTable(oldSug, true)
+      );
+
+      out.push(`<div class="section-head" style="margin-top:20px;padding-top:14px;border-top:1px solid rgba(148,163,184,0.2)">
+        <div>
+          <span class="section-title">🆕 未玩過高潛力新曲（B15 推薦）</span>
+          <div class="section-sub">SSS+ 可高於目前 B15 門檻 ${newFloor} R（未滿 15 首則門檻 0）· 符合共 ${d.unplayedNewTotal || 0} 張${(d.unplayedNewTotal || 0) > 60 ? '（顯示前 60 張）' : ''}</div>
+        </div>
+        <select id="sel-unplayed-sort" aria-label="未玩曲排序">
+          <option value="easiest" ${state.unplayedSort === 'easiest' ? 'selected' : ''}>最易定數 ↑</option>
+          <option value="potential" ${state.unplayedSort === 'potential' ? 'selected' : ''}>最高潛力 ↓</option>
+        </select>
+      </div>`);
+      out.push(
+        state.viewMode === 'cards'
+          ? newUnplayed.length
+            ? `<div class="cards-grid">${newUnplayed.map((r, i) => renderUnplayedCard(r, i + 1)).join('')}</div>`
+            : '<div style="padding:16px;text-align:center;color:#94a3b8;font-size:12px;">暫無符合條件嘅未玩新曲（可能已玩齊或高定數曲目已被篩選）。</div>'
+          : renderUnplayedTable(newUnplayed)
+      );
+
+      out.push(`<div class="section-head" style="margin-top:16px">
+        <div>
+          <span class="section-title">🆕 未玩過高潛力舊曲（B35 推薦）</span>
+          <div class="section-sub">SSS+ 可高於目前 B35 門檻 ${oldFloor} R（未滿 35 首則門檻 0）· 符合共 ${d.unplayedOldTotal || 0} 張${(d.unplayedOldTotal || 0) > 60 ? '（顯示前 60 張）' : ''}</div>
+        </div>
+      </div>`);
+      out.push(
+        state.viewMode === 'cards'
+          ? oldUnplayed.length
+            ? `<div class="cards-grid">${oldUnplayed.map((r, i) => renderUnplayedCard(r, i + 1)).join('')}</div>`
+            : '<div style="padding:16px;text-align:center;color:#94a3b8;font-size:12px;">暫無符合條件嘅未玩舊曲。</div>'
+          : renderUnplayedTable(oldUnplayed)
       );
     }
     $res.innerHTML = out.join('');
+    const $uSort = shadow.getElementById('sel-unplayed-sort');
+    if ($uSort) {
+      $uSort.onchange = (e) => {
+        state.unplayedSort = e.target.value;
+        renderResults();
+      };
+    }
   }
 
   function render() {
@@ -5848,6 +7749,7 @@
     state.open = open;
     $backdrop.classList.toggle('open', open);
     if (!open) {
+      closePosterPreview();
       closeDetailModal();
       restoreModalViewport();
       return;
@@ -5875,6 +7777,9 @@
     if (rec) openDetailModal(rec);
   });
 
+  $posterBackdrop.onclick = (e) => {
+    if (e.target === $posterBackdrop) closePosterPreview();
+  };
   $detailBackdrop.onclick = (e) => {
     if (e.target === $detailBackdrop) closeDetailModal();
   };
@@ -5884,7 +7789,9 @@
   };
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (state.detailRecord) {
+      if (state.posterOpen) {
+        closePosterPreview();
+      } else if (state.detailRecord) {
         closeDetailModal();
       } else if (state.open) {
         toggleModal(false);
