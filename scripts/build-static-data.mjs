@@ -22,12 +22,30 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.resolve(__dirname, '../data');
 
-async function fetchDxrWithFallback() {
-  try {
-    return await fetchJsonSafe(DXRATING_API_URL);
-  } catch {
-    return await fetchJsonSafe(DXRATING_GITHUB_URL);
+const OTOGE_DB_FALLBACK_URLS = {
+  intl: 'https://otoge-db.net/maimai/data/music-ex-intl.json',
+  jp: 'https://otoge-db.net/maimai/data/music-ex.json',
+};
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function fetchWithRetry(urls, { returnMeta = false, retries = 3, baseDelayMs = 1500, label = '' } = {}) {
+  const list = (Array.isArray(urls) ? urls : [urls]).filter(Boolean);
+  let lastErr = null;
+  for (const url of list) {
+    for (let attempt = 1; attempt <= retries; attempt++) {
+      try {
+        return await fetchJsonSafe(url, returnMeta);
+      } catch (err) {
+        lastErr = new Error(`${label || url} (${url}) attempt ${attempt}/${retries} failed: ${err.message}`);
+        console.warn(`[build-static-data] ${lastErr.message}`);
+        if (attempt < retries) {
+          await sleep(baseDelayMs * attempt);
+        }
+      }
+    }
   }
+  throw lastErr || new Error(`Failed to fetch ${label}`);
 }
 
 function sha256Short(str) {
@@ -47,13 +65,13 @@ async function main() {
     otogeJpRaw,
     arcadesRaw,
   ] = await Promise.all([
-    fetchJsonSafe(MAGIC_URLS[LATEST_DB_VERSION], true),
-    fetchJsonSafe(`${MAI_TOOLS_BASE_URL}/data/song-info/intl.json`),
-    fetchJsonSafe(`${MAI_TOOLS_BASE_URL}/data/song-info/jp.json`),
-    fetchDxrWithFallback(),
-    fetchJsonSafe(OTOGE_DB_URLS.intl),
-    fetchJsonSafe(OTOGE_DB_URLS.jp),
-    fetchJsonSafe(DXRATING_ARCADES_URL),
+    fetchWithRetry(MAGIC_URLS[LATEST_DB_VERSION], { returnMeta: true, label: 'magic.json' }),
+    fetchWithRetry(`${MAI_TOOLS_BASE_URL}/data/song-info/intl.json`, { label: 'song-info/intl' }),
+    fetchWithRetry(`${MAI_TOOLS_BASE_URL}/data/song-info/jp.json`, { label: 'song-info/jp' }),
+    fetchWithRetry([DXRATING_API_URL, DXRATING_GITHUB_URL], { label: 'dxrating-dxdata' }),
+    fetchWithRetry([OTOGE_DB_URLS.intl, OTOGE_DB_FALLBACK_URLS.intl], { label: 'otoge-db/intl' }),
+    fetchWithRetry([OTOGE_DB_URLS.jp, OTOGE_DB_FALLBACK_URLS.jp], { label: 'otoge-db/jp' }),
+    fetchWithRetry(DXRATING_ARCADES_URL, { label: 'dxrating-arcades' }),
   ]);
 
   const rawBytesTotal =
