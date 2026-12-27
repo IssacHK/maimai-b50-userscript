@@ -1119,4 +1119,31 @@ export const MODAL_STYLES = `
       padding: 4px 8px 4px 4px;
     }
   }
+  .pager-bar {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 12px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: #1e293b;
+    border: 1px solid rgba(148, 163, 184, 0.18);
+  }
+  .copy-fallback-ta {
+    width: 100%;
+    min-height: 240px;
+    margin-top: 10px;
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: #020617;
+    color: #f1f5f9;
+    font-size: 14px;
+    line-height: 1.45;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    box-sizing: border-box;
+  }
+  .btn-clear-inline { color: #fca5a5; }
 `;

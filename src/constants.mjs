@@ -2,7 +2,7 @@
 // 常數與設定（同步自 myjian/mai-tools 架構，最高支援到 MAGiCAL v27）
 // =========================================================================
 
-export const USERSCRIPT_VERSION = '2.0.0';
+export const USERSCRIPT_VERSION = '2.0.1';
 export const ALLOWED_ORIGINS = ['https://maimaidx.jp', 'https://maimaidx-eng.com'];
 
 export const STORAGE_PREFIX = 'mai_b50_private_v1_';

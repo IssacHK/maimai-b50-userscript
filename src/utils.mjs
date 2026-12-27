@@ -10,6 +10,7 @@ import {
   HK_REGION_ZH,
   JACKET_PNG_BASE,
   JACKET_WEBP_BASE,
+  PC_CACHE_TTL_MS,
   PC_COLOR_TIERS,
   RANK_DEFS,
   RANK_SSS_PLUS,
@@ -70,9 +71,22 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function scheduleIdle(fn, timeout = 250) {
   if (typeof requestIdleCallback === 'function') {
-    return requestIdleCallback(fn, { timeout });
+    return { kind: 'idle', id: requestIdleCallback(fn, { timeout }) };
   }
-  return setTimeout(fn, 60);
+  return { kind: 'timeout', id: setTimeout(fn, 60) };
+}
+
+export function cancelIdle(handle) {
+  if (!handle) return;
+  if (typeof handle === 'object') {
+    if (handle.kind === 'idle' && typeof cancelIdleCallback === 'function') {
+      cancelIdleCallback(handle.id);
+    } else if (handle.kind === 'timeout') {
+      clearTimeout(handle.id);
+    }
+    return;
+  }
+  clearTimeout(handle);
 }
 
 export function esc(str) {
@@ -360,4 +374,212 @@ export function parseManualOverrides(input) {
     });
   }
   return results;
+}
+
+function fnv1aHex(str, seed = 0x811c9dc5) {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+export function buildPlayerScopeKey(region, identity = {}) {
+  const reg = region === 'jp' ? 'jp' : 'intl';
+  const rawId = typeof identity?.playerId === 'string' ? identity.playerId.trim() : '';
+  if (rawId) {
+    return `${reg}_id_${fnv1aHex(rawId)}${fnv1aHex(rawId, 0x9e3779b9)}`;
+  }
+  const rawName = typeof identity?.playerName === 'string' ? identity.playerName.trim() : '';
+  if (!rawName) return null;
+  const normalized = typeof rawName.normalize === 'function' ? rawName.normalize('NFC') : rawName;
+  return `${reg}_n_${fnv1aHex(normalized)}${fnv1aHex(normalized, 0x9e3779b9)}_${normalized.length}`;
+}
+
+export function isThirdPartyCoverUrl(url, sameOrigin = typeof location !== 'undefined' ? location.origin : '') {
+  const s = String(url || '').trim();
+  if (!s) return false;
+  if (s.startsWith('/maimai-mobile/') || s.startsWith('data:') || s.startsWith('blob:')) return false;
+  if (sameOrigin && s.startsWith(`${sameOrigin}/maimai-mobile/`)) return false;
+  return /^https?:\/\//i.test(s) || s.startsWith('//');
+}
+
+export function filterCoverUrls(
+  coverUrls,
+  allowThirdParty = true,
+  sameOrigin = typeof location !== 'undefined' ? location.origin : ''
+) {
+  const cu = coverUrls && typeof coverUrls === 'object' ? coverUrls : {};
+  if (allowThirdParty) return cu;
+  const allowed = [cu.primary, cu.fallback, cu.fallback2].filter(
+    (u) => Boolean(u) && !isThirdPartyCoverUrl(u, sameOrigin)
+  );
+  return {
+    primary: allowed[0] || '',
+    fallback: allowed[1] || '',
+    fallback2: allowed[2] || '',
+  };
+}
+
+export async function copyTextWithFallback(
+  text,
+  doc = typeof document !== 'undefined' ? document : null,
+  nav = typeof navigator !== 'undefined' ? navigator : null
+) {
+  const value = String(text ?? '');
+  if (nav && nav.clipboard && typeof nav.clipboard.writeText === 'function') {
+    try {
+      await nav.clipboard.writeText(value);
+      return { ok: true, method: 'clipboard' };
+    } catch {}
+  }
+  if (!doc || !doc.body || typeof doc.createElement !== 'function') {
+    return { ok: false, method: 'none' };
+  }
+  let ta = null;
+  try {
+    ta = doc.createElement('textarea');
+    ta.value = value;
+    ta.readOnly = true;
+    if (typeof ta.setAttribute === 'function') {
+      ta.setAttribute('readonly', '');
+      ta.setAttribute('aria-hidden', 'true');
+    }
+    if (ta.style) {
+      ta.style.position = 'fixed';
+      ta.style.top = '0';
+      ta.style.left = '-9999px';
+      ta.style.width = '1px';
+      ta.style.height = '1px';
+      ta.style.opacity = '0';
+      ta.style.fontSize = '16px';
+      ta.style.pointerEvents = 'none';
+    }
+    doc.body.appendChild(ta);
+    if (typeof ta.focus === 'function') {
+      try {
+        ta.focus({ preventScroll: true });
+      } catch {
+        ta.focus();
+      }
+    }
+    if (typeof ta.select === 'function') ta.select();
+    if (typeof ta.setSelectionRange === 'function') {
+      try {
+        ta.setSelectionRange(0, value.length);
+      } catch {}
+    }
+    const ok = typeof doc.execCommand === 'function' ? Boolean(doc.execCommand('copy')) : false;
+    return { ok, method: ok ? 'execCommand' : 'none' };
+  } catch {
+    return { ok: false, method: 'none' };
+  } finally {
+    if (ta && typeof ta.remove === 'function') {
+      try {
+        ta.remove();
+      } catch {}
+    }
+  }
+}
+
+export function isTimestampFresh(ts, now = Date.now(), ttlMs = PC_CACHE_TTL_MS) {
+  return typeof ts === 'number' && ts > 0 && now - ts < ttlMs;
+}
+
+export function pruneExpiredPlayCounts(
+  playCounts,
+  now = Date.now(),
+  ttlMs = PC_CACHE_TTL_MS,
+  records = null,
+  wrapperFresh = true,
+  fallbackTs = 0
+) {
+  if (!playCounts || typeof playCounts !== 'object' || !wrapperFresh) {
+    return { byKey: {}, byIdx: {}, keyTs: {}, prunedCount: 1 };
+  }
+  const srcByKey = playCounts.byKey && typeof playCounts.byKey === 'object' ? playCounts.byKey : {};
+  const srcByIdx = playCounts.byIdx && typeof playCounts.byIdx === 'object' ? playCounts.byIdx : {};
+  const srcKeyTs = playCounts.keyTs && typeof playCounts.keyTs === 'object' ? playCounts.keyTs : {};
+  const byIdx = {};
+  const expiredIdxSet = new Set();
+  const validIdxSet = new Set();
+  let prunedCount = 0;
+
+  for (const [idx, ts] of Object.entries(srcByIdx)) {
+    if (isTimestampFresh(ts, now, ttlMs)) {
+      byIdx[idx] = ts;
+      validIdxSet.add(idx);
+    } else {
+      expiredIdxSet.add(idx);
+      prunedCount++;
+    }
+  }
+
+  // 若提供 records，建立 key -> idx 對應，方便清除已過期 idx 對應嘅 byKey 舊項目
+  const keyToIdx = new Map();
+  if (Array.isArray(records)) {
+    for (const r of records) {
+      if (r && r.idx) {
+        keyToIdx.set(getRecordKey(r), r.idx);
+      }
+    }
+  }
+
+  const byKey = {};
+  const keyTs = {};
+  for (const [k, val] of Object.entries(srcByKey)) {
+    if (!Array.isArray(val) || typeof val[0] !== 'number') {
+      prunedCount++;
+      continue;
+    }
+    const explicitTs = typeof srcKeyTs[k] === 'number' ? srcKeyTs[k] : 0;
+    if (explicitTs > 0) {
+      if (isTimestampFresh(explicitTs, now, ttlMs)) {
+        byKey[k] = val;
+        keyTs[k] = explicitTs;
+      } else {
+        prunedCount++;
+      }
+      continue;
+    }
+    const linkedIdx = keyToIdx.get(k);
+    if (linkedIdx) {
+      if (expiredIdxSet.has(linkedIdx)) {
+        prunedCount++;
+        continue;
+      }
+      if (validIdxSet.has(linkedIdx)) {
+        byKey[k] = val;
+        keyTs[k] = byIdx[linkedIdx];
+        continue;
+      }
+    }
+    // 舊版無 keyTs 快取且包裝尚未過期：沿用 fallbackTs（唔會自動續期）
+    if (fallbackTs > 0) {
+      if (isTimestampFresh(fallbackTs, now, ttlMs)) {
+        byKey[k] = val;
+        keyTs[k] = fallbackTs;
+      } else {
+        prunedCount++;
+      }
+    } else {
+      byKey[k] = val;
+    }
+  }
+  return { byKey, byIdx, keyTs, prunedCount };
+}
+
+export function computePlayCountsCacheExpireAt(playCounts, now = Date.now(), ttlMs = PC_CACHE_TTL_MS) {
+  let maxTs = 0;
+  const check = (map) => {
+    if (!map || typeof map !== 'object') return;
+    for (const ts of Object.values(map)) {
+      if (typeof ts === 'number' && ts > maxTs) maxTs = ts;
+    }
+  };
+  check(playCounts?.byIdx);
+  check(playCounts?.keyTs);
+  if (maxTs > 0) return maxTs + ttlMs;
+  return now + ttlMs;
 }

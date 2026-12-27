@@ -1,6 +1,6 @@
 {
   "name": "maimai-b50-userscript",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "description": "maimai DX B50 Private Userscript with precompiled static bundles, delta sync, lazy boot, and IndexedDB cover cache",
   "type": "module",

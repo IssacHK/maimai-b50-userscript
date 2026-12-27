@@ -11,23 +11,47 @@ import {
   PLAY_HISTORY_PATH,
   RATING_TARGET_PATH,
 } from './constants.mjs';
-import { loadCachedWithTTL, saveCachedWithTTL } from './storage.mjs';
+import { getCacheEpoch, isCurrentCacheEpoch, loadCachedWithTTL, saveCachedWithTTL } from './storage.mjs';
 import {
   getMinConstant,
   getSongKey,
   getText,
   normalizeSongName,
   parseMaimaiPlayDate,
+  pickBetterDxScore,
+  pickBetterFcap,
+  pickBetterSync,
   sleep,
 } from './utils.mjs';
 
-const domParser = typeof DOMParser !== 'undefined' ? new DOMParser() : null;
+let domParser = typeof DOMParser !== 'undefined' ? new DOMParser() : null;
 
 export function parseHtmlDocument(html) {
+  if (!domParser && typeof DOMParser !== 'undefined') {
+    domParser = new DOMParser();
+  }
   if (!domParser) {
     throw new Error('當前環境未提供 DOMParser');
   }
   return domParser.parseFromString(html, 'text/html');
+}
+
+export function isValidScoreListDoc(doc) {
+  if (!doc || !doc.querySelector) return false;
+  if (
+    doc.querySelector('form[action*="submit"] input[name="segaId"]') ||
+    doc.querySelector('.p_10.f_14.t_c a[href*="login"]')
+  ) {
+    return false;
+  }
+  const wrapper = doc.querySelector('.main_wrapper.t_c');
+  if (!wrapper) return false;
+  // 有效成績列表頁至少會有 genre 標題、曲目區塊或難度切換元素（空難度頁面仍會保留框架）
+  const hasStructure = Boolean(
+    wrapper.querySelector('.screw_block, .w_450.m_15.p_r.f_0, .music_name_block, .music_score_block, select[name="genre"], select[name="diff"], form[action*="search"]') ||
+      doc.querySelector('select[name="genre"], select[name="diff"], a[href*="/maimai-mobile/record/musicGenre/"]')
+  );
+  return hasStructure;
 }
 
 export async function fetchPage(url) {
@@ -44,6 +68,9 @@ export async function fetchPage(url) {
     doc.querySelector('.p_10.f_14.t_c a[href*="login"]')
   ) {
     throw new Error('登入狀態已失效，請重新登入 maimai DX NET 後再試。');
+  }
+  if (doc.querySelector('.container_red .p_10.f_14.t_c, .err_block, #maintenance')) {
+    throw new Error(`載入 ${url} 失敗：官網回傳錯誤或維護頁面。`);
   }
   return doc;
 }
@@ -146,6 +173,7 @@ export function readVersionFromDoc(doc) {
 }
 
 export async function detectGameVersion(currentDoc = typeof document !== 'undefined' ? document : null) {
+  const startEpoch = getCacheEpoch();
   const cached = loadCachedWithTTL('game_ver');
   if (cached && cached.fresh && Number.isInteger(cached.data)) {
     return cached.data;
@@ -156,7 +184,7 @@ export async function detectGameVersion(currentDoc = typeof document !== 'undefi
     ver = readVersionFromDoc(doc);
   }
   if (ver !== null) {
-    saveCachedWithTTL('game_ver', ver);
+    if (isCurrentCacheEpoch(startEpoch)) saveCachedWithTTL('game_ver', ver, undefined, startEpoch);
     return ver;
   }
   return cached ? cached.data : LATEST_DB_VERSION;
@@ -175,12 +203,17 @@ const PLAYLOG_SYNC_MAP = {
 
 const genreByIdxCache = new Map();
 
+export function clearScraperCaches() {
+  genreByIdxCache.clear();
+}
+
 export async function fetchSongGenreByIdx(idx) {
   if (genreByIdxCache.has(idx)) return genreByIdxCache.get(idx);
+  const startEpoch = getCacheEpoch();
   await sleep(FETCH_DELAY_MS);
   const doc = await fetchPage(`/maimai-mobile/record/musicDetail/?idx=${encodeURIComponent(idx)}`);
   const genre = getText(doc.querySelector('.t_r.blue'));
-  genreByIdxCache.set(idx, genre);
+  if (isCurrentCacheEpoch(startEpoch)) genreByIdxCache.set(idx, genre);
   return genre;
 }
 
@@ -290,11 +323,22 @@ export async function fetchRecentPlays(gameVer, visitedKeys, preloadedDoc = null
   const doc = preloadedDoc || (await fetchPage(PLAY_HISTORY_PATH));
   const playlogs = parsePlaylogRowsFromDoc(doc, gameVer);
   const records = [];
+  const byKey = new Map();
   for (const p of playlogs) {
     if (!p.isNewRecord) continue;
-    if (visitedKeys.has(p.key)) continue;
-    visitedKeys.add(p.key);
-    records.push({
+    if (byKey.has(p.key)) {
+      const existing = byKey.get(p.key);
+      if (p.achievement > existing.achievement) existing.achievement = p.achievement;
+      existing.fcap = pickBetterFcap(existing.fcap, p.fcap);
+      existing.sync = pickBetterSync(existing.sync, p.sync);
+      existing.dxscore = pickBetterDxScore(existing.dxscore, p.dxscore);
+      if (!existing.genre && p.genre) existing.genre = p.genre;
+      if (!existing.imgUrl && p.imgUrl) existing.imgUrl = p.imgUrl;
+      continue;
+    }
+    if (visitedKeys && visitedKeys.has(p.key)) continue;
+    if (visitedKeys) visitedKeys.add(p.key);
+    const rec = {
       _key: p.key,
       songName: p.songName,
       genre: p.genre,
@@ -308,7 +352,20 @@ export async function fetchRecentPlays(gameVer, visitedKeys, preloadedDoc = null
       source: 'recent',
       fcapUnknown: false,
       imgUrl: p.imgUrl,
-    });
+    };
+    byKey.set(p.key, rec);
+    records.push(rec);
+  }
+  // 再掃一次同一頁 playlogs，避免其中一場取得更高 AP/FC/SYNC/DX Score 但未標記 New Record
+  for (const p of playlogs) {
+    const existing = byKey.get(p.key);
+    if (!existing) continue;
+    if (p.achievement > existing.achievement) existing.achievement = p.achievement;
+    existing.fcap = pickBetterFcap(existing.fcap, p.fcap);
+    existing.sync = pickBetterSync(existing.sync, p.sync);
+    existing.dxscore = pickBetterDxScore(existing.dxscore, p.dxscore);
+    if (!existing.genre && p.genre) existing.genre = p.genre;
+    if (!existing.imgUrl && p.imgUrl) existing.imgUrl = p.imgUrl;
   }
   return { records, playlogs };
 }
@@ -345,9 +402,22 @@ export function parseDifficultyScoresFromDoc(doc, difficulty, gameVer, visitedKe
       const existing = backfillMap ? backfillMap.get(key) : null;
       if (existing) {
         if (!existing.idx && idx) existing.idx = idx;
-        if (!existing.sync) existing.sync = extractListSync(row);
-        if (!existing.dxscore) existing.dxscore = extractDxScore(row);
         if (!existing.genre && currentGenre) existing.genre = currentGenre;
+        if (achievement > (existing.achievement || 0)) existing.achievement = achievement;
+        const incFcap = extractListApFc(row);
+        const nextFcap = pickBetterFcap(existing.fcap, incFcap);
+        if (nextFcap !== existing.fcap) existing.fcap = nextFcap;
+        const incSync = extractListSync(row);
+        const nextSync = pickBetterSync(existing.sync, incSync);
+        if (nextSync !== existing.sync) existing.sync = nextSync;
+        const incDx = extractDxScore(row);
+        const nextDx = pickBetterDxScore(existing.dxscore, incDx);
+        if (nextDx !== existing.dxscore) existing.dxscore = nextDx;
+        if (!existing.officialLvText && lvText) existing.officialLvText = lvText;
+        if (lvText && (!existing.fallbackLevel || existing.fallbackLevel <= 1)) {
+          existing.fallbackLevel = getMinConstant(gameVer, lvText);
+        }
+        if (existing.fcapUnknown) existing.fcapUnknown = false;
       }
       continue;
     }
@@ -375,6 +445,9 @@ export function parseDifficultyScoresFromDoc(doc, difficulty, gameVer, visitedKe
 
 export async function fetchDifficultyScores(difficulty, url, gameVer, visitedKeys, backfillMap = null, preloadedDoc = null) {
   const doc = preloadedDoc || (await fetchPage(url));
+  if (!isValidScoreListDoc(doc)) {
+    throw new Error(`難度頁面結構異常（${DIFF_TEXT[difficulty] || difficulty}），已保留原有成績避免覆蓋。`);
+  }
   return parseDifficultyScoresFromDoc(doc, difficulty, gameVer, visitedKeys, backfillMap);
 }
 

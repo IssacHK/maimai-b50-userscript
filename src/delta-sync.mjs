@@ -84,14 +84,15 @@ export function mergePlaylogsIntoState({
   const prevSeen = new Set(Array.isArray(lastCursor?.seenFingerprints) ? lastCursor.seenFingerprints : []);
   const cutoffTs = lastCursor?.latestPlayTs || existingTimestamp || 0;
 
-  // 判斷 50 場係咪已經填滿且最舊嗰場仍然新過上次同步點（代表中間可能漏咗第 51+ 場）
+  // 判斷 50 場係咪已經填滿且最舊嗰場仍然新過上次同步點（或缺少時間戳未能確認銜接）
   const oldestPlay = logs[logs.length - 1];
+  const hasMissingPlayTs = logs.some((p) => !(p.playTs > 0));
   const hasPlaylogGap =
     logs.length >= 50 &&
     cutoffTs > 0 &&
-    oldestPlay &&
-    oldestPlay.playTs > cutoffTs &&
-    !prevSeen.has(oldestPlay.fingerprint);
+    Boolean(oldestPlay) &&
+    ((oldestPlay.playTs > cutoffTs && !prevSeen.has(oldestPlay.fingerprint)) ||
+      (hasMissingPlayTs && !prevSeen.has(oldestPlay.fingerprint)));
 
   let updatedScoreCount = 0;
   let newSongCount = 0;
@@ -201,7 +202,7 @@ export function mergePlaylogsIntoState({
     }
   }
 
-  const nextCursor = buildPlaylogCursor(logs, lastCursor);
+  const nextCursor = hasPlaylogGap ? lastCursor : buildPlaylogCursor(logs, lastCursor);
   const changed = updatedScoreCount > 0 || newSongCount > 0 || newPlayCountEvents > 0;
 
   return {
@@ -302,7 +303,11 @@ export function verifyDeltaConsistency({
   officialRating,
   hasPlaylogGap,
   isFallbackVer = false,
+  playlogCount = null,
 }) {
+  if (typeof playlogCount === 'number' && playlogCount <= 0) {
+    return { ok: false, reason: '最近遊玩紀錄解析出 0 筆，自動退回完整掃描' };
+  }
   if (hasPlaylogGap) {
     return { ok: false, reason: '超過 50 場未同步，自動補齊完整難度表' };
   }

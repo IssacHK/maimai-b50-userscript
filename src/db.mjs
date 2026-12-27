@@ -16,6 +16,8 @@ import {
   SOURCE_LABELS,
 } from './constants.mjs';
 import {
+  getCacheEpoch,
+  isCurrentCacheEpoch,
   loadCachedWithTTL,
   saveCachedWithSizeGuard,
   saveCachedWithTTL,
@@ -596,7 +598,7 @@ export function buildMergedSongBundle({
 // 四層定數載入管線：預編譯高速包 → magic.json → DXRating v1 → otoge-db
 // =========================================================================
 
-async function fetchBundleSource(gameVer, region, forceRefresh, onStatus) {
+async function fetchBundleSource(gameVer, region, forceRefresh, onStatus, canPersist) {
   // 歷史舊版本計分（v18..v26）維持使用 magic 對應歷史版本表以保證定數時代一致
   if (gameVer < LATEST_DB_VERSION && MAGIC_URLS[gameVer]) {
     throw new Error(`歷史版本 v${gameVer} 改用專屬版本定數表`);
@@ -617,6 +619,7 @@ async function fetchBundleSource(gameVer, region, forceRefresh, onStatus) {
   }
   const payload = {
     source: 'bundle',
+    region: reg,
     songs,
     regionInfo: null,
     versionNames: Array.isArray(raw.versionNames) ? raw.versionNames : [],
@@ -624,29 +627,30 @@ async function fetchBundleSource(gameVer, region, forceRefresh, onStatus) {
     fetchedAt: Date.now(),
     hasCovers: true,
   };
-  saveCachedWithTTL(cacheKey, payload);
+  if (canPersist()) saveCachedWithTTL(cacheKey, payload);
   return { ...payload, fromCache: false };
 }
 
-async function fetchMagicSource(gameVer, region, forceRefresh, onStatus) {
+async function fetchMagicSource(gameVer, region, forceRefresh, onStatus, canPersist) {
+  const reg = region === 'jp' ? 'jp' : 'intl';
   const dbVer = MAGIC_URLS[gameVer] ? gameVer : LATEST_DB_VERSION;
-  const magicKey = `src_magic_${dbVer}`;
-  const regionKey = `songinfo_${region}`;
+  const magicKey = `src_magic_${dbVer}_${reg}`;
+  const regionKey = `songinfo_${reg}`;
 
   const cached = loadCachedWithTTL(magicKey);
-  if (!forceRefresh && cached && cached.fresh) {
+  if (!forceRefresh && cached && cached.fresh && (!cached.data?.region || cached.data.region === reg)) {
     return { ...cached.data, fromCache: true };
   }
 
-  onStatus?.(`正在下載 myjian 定數表 (v${dbVer})...`);
+  onStatus?.(`正在下載 myjian 定數表 (v${dbVer} · ${reg.toUpperCase()})...`);
   const [{ data: songs, lastModified }, regionInfo] = await Promise.all([
     fetchJsonSafe(MAGIC_URLS[dbVer], true),
     (async () => {
       const cachedRegion = loadCachedWithTTL(regionKey);
       if (!forceRefresh && cachedRegion && cachedRegion.fresh) return cachedRegion.data;
       try {
-        const ri = await fetchJsonSafe(`${MAI_TOOLS_BASE_URL}/data/song-info/${region}.json`);
-        saveCachedWithTTL(regionKey, ri);
+        const ri = await fetchJsonSafe(`${MAI_TOOLS_BASE_URL}/data/song-info/${reg}.json`);
+        if (canPersist()) saveCachedWithTTL(regionKey, ri);
         return ri;
       } catch {
         return cachedRegion ? cachedRegion.data : null;
@@ -663,18 +667,20 @@ async function fetchMagicSource(gameVer, region, forceRefresh, onStatus) {
 
   const payload = {
     source: 'magic',
+    region: reg,
     songs,
     regionInfo,
     versionNames: [],
     sourceUpdatedAt: lastModified,
     fetchedAt: Date.now(),
   };
-  saveCachedWithTTL(magicKey, payload);
+  if (canPersist()) saveCachedWithTTL(magicKey, payload);
   return { ...payload, fromCache: false };
 }
 
-async function fetchDxRatingSource(region, forceRefresh, onStatus, onMetaExtracted = null) {
-  const key = `src_dxrating_${region}`;
+async function fetchDxRatingSource(region, forceRefresh, onStatus, onMetaExtracted = null, canPersist = () => true) {
+  const reg = region === 'jp' ? 'jp' : 'intl';
+  const key = `src_dxrating_${reg}`;
   const cached = loadCachedWithTTL(key);
   if (!forceRefresh && cached && cached.fresh && cached.data?.hasCovers) {
     return { ...cached.data, fromCache: true };
@@ -689,19 +695,22 @@ async function fetchDxRatingSource(region, forceRefresh, onStatus, onMetaExtract
     onStatus?.('DXRating API 無回應，改試 GitHub 鏡像...');
     raw = await fetchJsonSafe(DXRATING_GITHUB_URL);
   }
-  const normalized = normalizeFromDxRating(raw, region);
+  const normalized = normalizeFromDxRating(raw, reg);
   if (!normalized.songs.length) {
     throw new Error('DXRating 曲庫解析失敗或為空');
   }
   try {
     const meta = extractDxrMeta(raw);
-    saveCachedWithSizeGuard('src_dxr_meta_v1', meta);
-    if (onMetaExtracted) onMetaExtracted(meta);
+    if (canPersist()) {
+      saveCachedWithSizeGuard('src_dxr_meta_v1', meta);
+      if (onMetaExtracted) onMetaExtracted(meta);
+    }
   } catch (e) {
     console.warn('[B50 Private] extractDxrMeta failed:', e);
   }
   const payload = {
     source: 'dxrating',
+    region: reg,
     songs: normalized.songs,
     regionInfo: null,
     versionNames: normalized.versionNames,
@@ -709,19 +718,20 @@ async function fetchDxRatingSource(region, forceRefresh, onStatus, onMetaExtract
     fetchedAt: Date.now(),
     hasCovers: true,
   };
-  saveCachedWithTTL(key, payload);
+  if (canPersist()) saveCachedWithTTL(key, payload);
   return { ...payload, fromCache: false };
 }
 
-async function fetchOtogeSource(gameVer, region, forceRefresh, onStatus) {
-  const key = `src_otoge_${region}`;
+async function fetchOtogeSource(gameVer, region, forceRefresh, onStatus, canPersist = () => true) {
+  const reg = region === 'jp' ? 'jp' : 'intl';
+  const key = `src_otoge_${reg}`;
   const cached = loadCachedWithTTL(key);
   if (!forceRefresh && cached && cached.fresh && cached.data?.hasCovers) {
     return { ...cached.data, fromCache: true };
   }
 
-  onStatus?.(`正在下載 otoge-db (${region.toUpperCase()}) 曲庫...`);
-  const url = OTOGE_DB_URLS[region] || OTOGE_DB_URLS.jp;
+  onStatus?.(`正在下載 otoge-db (${reg.toUpperCase()}) 曲庫...`);
+  const url = OTOGE_DB_URLS[reg] || OTOGE_DB_URLS.jp;
   const raw = await fetchJsonSafe(url);
   const normalized = normalizeFromOtogeDb(raw, gameVer);
   if (!normalized.songs.length) {
@@ -729,6 +739,7 @@ async function fetchOtogeSource(gameVer, region, forceRefresh, onStatus) {
   }
   const payload = {
     source: 'otoge',
+    region: reg,
     songs: normalized.songs,
     regionInfo: null,
     versionNames: [],
@@ -736,7 +747,7 @@ async function fetchOtogeSource(gameVer, region, forceRefresh, onStatus) {
     fetchedAt: Date.now(),
     hasCovers: true,
   };
-  saveCachedWithTTL(key, payload);
+  if (canPersist()) saveCachedWithTTL(key, payload);
   return { ...payload, fromCache: false };
 }
 
@@ -751,9 +762,13 @@ export function getSourceOrder(preferred, gameVer = LATEST_DB_VERSION) {
 }
 
 export async function loadSongDatabase(gameVer, region, onStatus, options = {}) {
+  const reg = region === 'jp' ? 'jp' : 'intl';
   const preferred = options.preferredSource || 'auto';
   const forceRefresh = Boolean(options.forceRefresh);
   const onMetaExtracted = options.onMetaExtracted || null;
+  const startEpoch = getCacheEpoch();
+  const extShouldPersist = typeof options.shouldPersist === 'function' ? options.shouldPersist : null;
+  const canPersist = () => isCurrentCacheEpoch(startEpoch) && (!extShouldPersist || extShouldPersist());
   const order = getSourceOrder(preferred, gameVer);
   const errors = [];
   let payload = null;
@@ -763,13 +778,13 @@ export async function loadSongDatabase(gameVer, region, onStatus, options = {}) 
     const src = order[i];
     try {
       if (src === 'bundle') {
-        payload = await fetchBundleSource(gameVer, region, forceRefresh, onStatus);
+        payload = await fetchBundleSource(gameVer, reg, forceRefresh, onStatus, canPersist);
       } else if (src === 'magic') {
-        payload = await fetchMagicSource(gameVer, region, forceRefresh, onStatus);
+        payload = await fetchMagicSource(gameVer, reg, forceRefresh, onStatus, canPersist);
       } else if (src === 'dxrating') {
-        payload = await fetchDxRatingSource(region, forceRefresh, onStatus, onMetaExtracted);
+        payload = await fetchDxRatingSource(reg, forceRefresh, onStatus, onMetaExtracted, canPersist);
       } else if (src === 'otoge') {
-        payload = await fetchOtogeSource(gameVer, region, forceRefresh, onStatus);
+        payload = await fetchOtogeSource(gameVer, reg, forceRefresh, onStatus, canPersist);
       }
       // bundle 若未發佈而退回 magic 屬於正常無感切換，唔視為警告錯誤
       usedFallbackSource = i > 0 && !(order[0] === 'bundle' && i === 1);
@@ -783,13 +798,36 @@ export async function loadSongDatabase(gameVer, region, onStatus, options = {}) 
   }
 
   if (!payload) {
+    const magicVer = MAGIC_URLS[gameVer] ? gameVer : LATEST_DB_VERSION;
     for (const src of order) {
-      const key =
-        src === 'bundle'
-          ? `src_bundle_${region}_v1`
-          : src === 'magic'
-            ? `src_magic_${MAGIC_URLS[gameVer] ? gameVer : LATEST_DB_VERSION}`
-            : `src_${src}_${region}`;
+      if (src === 'magic') {
+        const scopedExpired = loadCachedWithTTL(`src_magic_${magicVer}_${reg}`);
+        if (
+          scopedExpired &&
+          scopedExpired.data &&
+          Array.isArray(scopedExpired.data.songs) &&
+          (!scopedExpired.data.region || scopedExpired.data.region === reg)
+        ) {
+          payload = { ...scopedExpired.data, fromCache: true, isExpiredCache: true };
+          usedFallbackSource = true;
+          break;
+        }
+        // 舊版無 region 快取只可作離線備援且丟棄可能錯區服嘅 regionInfo
+        const legacyExpired = loadCachedWithTTL(`src_magic_${magicVer}`);
+        if (legacyExpired && legacyExpired.data && Array.isArray(legacyExpired.data.songs)) {
+          payload = {
+            ...legacyExpired.data,
+            region: reg,
+            regionInfo: null,
+            fromCache: true,
+            isExpiredCache: true,
+          };
+          usedFallbackSource = true;
+          break;
+        }
+        continue;
+      }
+      const key = src === 'bundle' ? `src_bundle_${reg}_v1` : `src_${src}_${reg}`;
       const expired = loadCachedWithTTL(key);
       if (expired && expired.data && Array.isArray(expired.data.songs)) {
         payload = { ...expired.data, fromCache: true, isExpiredCache: true };
@@ -803,11 +841,11 @@ export async function loadSongDatabase(gameVer, region, onStatus, options = {}) 
     throw new Error(`無法載入任何定數來源（${errors.join('；')}）`);
   }
 
-  if (Array.isArray(payload.versionNames) && payload.versionNames.length) {
+  if (Array.isArray(payload.versionNames) && payload.versionNames.length && canPersist()) {
     setDynamicVersionNames(payload.versionNames);
   }
 
-  const db = new SongDatabase(gameVer, region);
+  const db = new SongDatabase(gameVer, reg);
   let maxDebut = 0;
   for (const song of payload.songs || []) {
     if (song.debut > maxDebut) maxDebut = song.debut;
@@ -833,7 +871,7 @@ export async function loadSongDatabase(gameVer, region, onStatus, options = {}) 
     });
   }
 
-  for (const removed of getRemovedSongs(region, gameVer)) {
+  for (const removed of getRemovedSongs(reg, gameVer)) {
     db.deleteSong(removed);
   }
 
@@ -852,7 +890,10 @@ export async function loadSongDatabase(gameVer, region, onStatus, options = {}) 
 }
 
 // 方案 D：優先下載預編譯精簡版 DXRating 標籤/別名包（省去下載及解析數 MB 原始 dxdata.json）
-export async function fetchDxrMetaFast(forceRefresh = false) {
+export async function fetchDxrMetaFast(forceRefresh = false, shouldPersist = null) {
+  const startEpoch = getCacheEpoch();
+  const canPersist = () =>
+    isCurrentCacheEpoch(startEpoch) && (typeof shouldPersist !== 'function' || shouldPersist());
   const cached = loadCachedWithTTL('src_dxr_meta_v1');
   if (!forceRefresh && cached && cached.fresh && cached.data?.sheetMeta) {
     return decorateDxrMetaWithSearchIndex(cached.data);
@@ -864,7 +905,7 @@ export async function fetchDxrMetaFast(forceRefresh = false) {
         ...precompiled,
         fetchedAt: Date.now(),
       });
-      saveCachedWithSizeGuard('src_dxr_meta_v1', meta);
+      if (canPersist()) saveCachedWithSizeGuard('src_dxr_meta_v1', meta);
       return meta;
     }
   } catch (e) {
@@ -879,12 +920,15 @@ export async function fetchDxrMetaFast(forceRefresh = false) {
     raw = await fetchJsonSafe(DXRATING_GITHUB_URL);
   }
   const meta = extractDxrMeta(raw);
-  saveCachedWithSizeGuard('src_dxr_meta_v1', meta);
+  if (canPersist()) saveCachedWithSizeGuard('src_dxr_meta_v1', meta);
   return meta;
 }
 
 // 方案 D：優先下載預編譯精簡版 maimai 機舖包（並預先建立搜尋索引）
-export async function fetchArcadesFast(forceRefresh = false) {
+export async function fetchArcadesFast(forceRefresh = false, shouldPersist = null) {
+  const startEpoch = getCacheEpoch();
+  const canPersist = () =>
+    isCurrentCacheEpoch(startEpoch) && (typeof shouldPersist !== 'function' || shouldPersist());
   const cached = loadCachedWithTTL('arcades_v1');
   if (!forceRefresh && cached && cached.fresh && Array.isArray(cached.data?.venues)) {
     return {
@@ -899,7 +943,7 @@ export async function fetchArcadesFast(forceRefresh = false) {
         venues: precompiled.venues,
         fetchedAt: precompiled.fetchedAt || Date.now(),
       };
-      saveCachedWithSizeGuard('arcades_v1', payload);
+      if (canPersist()) saveCachedWithSizeGuard('arcades_v1', payload);
       return {
         venues: indexArcadeVenues(payload.venues),
         fetchedAt: payload.fetchedAt,
@@ -912,7 +956,7 @@ export async function fetchArcadesFast(forceRefresh = false) {
   const raw = await fetchJsonSafe(DXRATING_ARCADES_URL);
   const parsed = extractArcades(raw);
   if (!parsed.venues.length) throw new Error('機舖資料為空');
-  saveCachedWithSizeGuard('arcades_v1', parsed);
+  if (canPersist()) saveCachedWithSizeGuard('arcades_v1', parsed);
   return {
     venues: indexArcadeVenues(parsed.venues),
     fetchedAt: parsed.fetchedAt,

@@ -44,6 +44,14 @@ export function drawRoundedCover(ctx, img, x, y, w, h, r, fallbackColor) {
   } else {
     ctx.fillStyle = fallbackColor || '#1e293b';
     ctx.fillRect(x, y, w, h);
+    if (w >= 48) {
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.font = `700 ${Math.round(Math.min(w, h) * 0.36)}px ${FONT_STACK}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('♪', x + w / 2, y + h / 2);
+      ctx.textAlign = 'left';
+    }
   }
   ctx.restore();
 }
@@ -209,8 +217,10 @@ export async function generateLevelBoardCanvas(
   gameVer,
   theme,
   activeSource,
-  onProgress
+  onProgress,
+  options = {}
 ) {
+  const { allowThirdPartyCovers = true, sameOrigin } = options;
   const pal = getPosterPalette(theme);
   const groups = boardData.groups || [];
   const st = boardData.stats || { all: 0 };
@@ -245,7 +255,10 @@ export async function generateLevelBoardCanvas(
   groups.forEach((g) => {
     (g.items || []).forEach((it) => entries.push({ key: it.key, coverUrls: it.coverUrls }));
   });
-  const imgMap = await loadImagesPool(entries, 12, onProgress);
+  const imgMap = await loadImagesPool(entries, 12, onProgress, {
+    allowThirdParty: allowThirdPartyCovers,
+    sameOrigin,
+  });
 
   const canvas = document.createElement('canvas');
   canvas.width = W;
@@ -505,7 +518,13 @@ export async function generateB50PosterCanvas(
   options = {},
   onProgress = null
 ) {
-  const { activeSource = null, dxrMeta = null, getPlayCountFn = null } = options;
+  const {
+    activeSource = null,
+    dxrMeta = null,
+    getPlayCountFn = null,
+    allowThirdPartyCovers = true,
+    sameOrigin,
+  } = options;
   const pal = getPosterPalette(theme);
   const b35 = (d.oldRecords || []).slice(0, d.oldTopCount);
   const b15 = (d.newRecords || []).slice(0, d.newTopCount);
@@ -542,7 +561,10 @@ export async function generateB50PosterCanvas(
     key: getRecordKey(r),
     coverUrls: r.coverUrls,
   }));
-  const imgMap = await loadImagesPool(entries, 12, onProgress);
+  const imgMap = await loadImagesPool(entries, 12, onProgress, {
+    allowThirdParty: allowThirdPartyCovers,
+    sameOrigin,
+  });
 
   const canvas = document.createElement('canvas');
   canvas.width = W;

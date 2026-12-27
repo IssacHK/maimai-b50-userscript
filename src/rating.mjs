@@ -182,8 +182,8 @@ export function computeUnplayedCandidates(db, playedKeySet, newFloor, oldFloor, 
   unplayedNew.sort(newFloor > 0 ? cmpEasiest : cmpPotential);
   unplayedOld.sort(oldFloor > 0 ? cmpEasiest : cmpPotential);
   return {
-    unplayedNewCandidates: unplayedNew.slice(0, 60),
-    unplayedOldCandidates: unplayedOld.slice(0, 60),
+    unplayedNewCandidates: unplayedNew,
+    unplayedOldCandidates: unplayedOld,
     unplayedNewTotal: unplayedNew.length,
     unplayedOldTotal: unplayedOld.length,
   };

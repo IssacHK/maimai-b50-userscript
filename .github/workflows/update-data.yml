@@ -9,11 +9,13 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  test-and-refresh:
+  test:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,17 +25,35 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Refresh precompiled datasets on schedule or manual trigger
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        run: npm run build:data
-
       - name: Build single-file userscript & run automated test suite
         run: |
           npm run build:script
           npm test
 
+  refresh-data:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Refresh precompiled datasets
+        run: npm run build:data
+
+      - name: Rebuild userscript & verify tests against refreshed datasets
+        run: |
+          npm run build:script
+          npm test
+
       - name: Commit updated static data bundles if changed
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
