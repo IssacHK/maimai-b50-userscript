@@ -2,11 +2,13 @@
 // 常數與設定（同步自 myjian/mai-tools 架構，最高支援到 MAGiCAL v27）
 // =========================================================================
 
-export const USERSCRIPT_VERSION = '2.0.1';
+export const USERSCRIPT_VERSION = '2.0.2';
 export const ALLOWED_ORIGINS = ['https://maimaidx.jp', 'https://maimaidx-eng.com'];
 
 export const STORAGE_PREFIX = 'mai_b50_private_v1_';
 export const BOOT_META_KEY = 'boot_meta_v2';
+export const CLEAR_GEN_KEY = 'clear_gen_v1';
+export const SYNC_CHANNEL_NAME = 'mai_b50_private_sync_v1';
 export const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 小時
 export const PC_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 遊玩次數快取 30 日
 export const FETCH_DELAY_MS = 120; // 請求之間留少少間隔，避免短時間狂敲伺服器

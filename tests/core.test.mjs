@@ -308,7 +308,7 @@ test('stats memoization returns cached objects and pre-indexed alias search matc
 
 test('bundled userscript satisfies @grant none, valid syntax, and lazy boot reads only boot_meta_v2', () => {
   const code = fs.readFileSync(path.join(ROOT, 'maimai-b50-private.user.js'), 'utf8');
-  assert.match(code, /@version\s+2\.0\.1/);
+  assert.match(code, /@version\s+2\.0\.2/);
   assert.match(code, /@grant\s+none/);
   new vm.Script(code, { filename: 'maimai-b50-private.user.js' });
 

@@ -1,3 +1,4 @@
+import { DIFF_TEXT } from './constants.mjs';
 import {
   getRecordKey,
   getSongKey,
@@ -169,8 +170,8 @@ export function mergePlaylogsIntoState({
       touchedDiffSet.add(p.difficulty);
     }
 
-    // 方案 A：遊玩次數無請求差量累加
-    if (playCounts && playCounts.byKey) {
+    // 方案 A：遊玩次數無請求差量累加（僅喺無斷層、游標可安全推進時累加，避免重複開啟同一 50 場頁面重複計數）
+    if (!hasPlaylogGap && playCounts && playCounts.byKey) {
       const existingPc = playCounts.byKey[canonicalKey];
       if (brandNewKeysInBatch.has(canonicalKey)) {
         // 初見新曲（原本唔喺總成績表內）：呢批 playlog 出現幾多次就係幾多次
@@ -329,4 +330,126 @@ export function verifyDeltaConsistency({
     };
   }
   return { ok: true, reason: '' };
+}
+
+function getCanonicalChartId(r) {
+  if (!r) return '';
+  if (r.songName === 'Link') {
+    return `${r.songName}|${r.genre || ''}|${r.chartType}|${r.difficulty}`;
+  }
+  return `${r.songName}|${r.chartType}|${r.difficulty}`;
+}
+
+/**
+ * 全量同步完整性保護：檢查各難度數量、舊譜面缺失率及官方 Rating 落差，
+ * 避免頁面框架正常但內容殘缺（如 MASTER 35 → 1）時覆蓋完整舊快照。
+ */
+export function validateFullSyncSnapshot({
+  oldRecords = [],
+  newRecords = [],
+  officialRating = null,
+  newRatingTotal = null,
+  recentPlayFetchFailed = false,
+  ratingTargetFailed = false,
+}) {
+  const oldList = Array.isArray(oldRecords) ? oldRecords : [];
+  const newList = Array.isArray(newRecords) ? newRecords : [];
+  const oldDiffCounts = [0, 0, 0, 0, 0];
+  const newDiffCounts = [0, 0, 0, 0, 0];
+  const oldKeysByDiff = [new Set(), new Set(), new Set(), new Set(), new Set()];
+  const newKeysByDiff = [new Set(), new Set(), new Set(), new Set(), new Set()];
+  const oldAllKeys = new Set();
+  const newAllKeys = new Set();
+
+  for (const r of oldList) {
+    if (!r) continue;
+    const ck = getCanonicalChartId(r);
+    oldAllKeys.add(ck);
+    if (r.difficulty >= 0 && r.difficulty <= 4) {
+      oldDiffCounts[r.difficulty]++;
+      oldKeysByDiff[r.difficulty].add(ck);
+    }
+  }
+  for (const r of newList) {
+    if (!r) continue;
+    const ck = getCanonicalChartId(r);
+    newAllKeys.add(ck);
+    if (r.difficulty >= 0 && r.difficulty <= 4) {
+      newDiffCounts[r.difficulty]++;
+      newKeysByDiff[r.difficulty].add(ck);
+    }
+  }
+
+  const missingByDiff = [0, 0, 0, 0, 0];
+  for (let d = 0; d < 5; d++) {
+    for (const k of oldKeysByDiff[d]) {
+      if (!newKeysByDiff[d].has(k)) missingByDiff[d]++;
+    }
+  }
+  let missingTotal = 0;
+  for (const k of oldAllKeys) {
+    if (!newAllKeys.has(k)) missingTotal++;
+  }
+
+  if (!oldList.length) {
+    return { ok: true, reason: '', details: [], missingTotal: 0, missingByDiff, oldDiffCounts, newDiffCounts, allowForceOverride: false };
+  }
+
+  const details = [];
+  for (let d = 0; d < 5; d++) {
+    const oldCnt = oldDiffCounts[d];
+    const newCnt = newDiffCounts[d];
+    const miss = missingByDiff[d];
+    if (oldCnt > 0 && newCnt === 0) {
+      details.push(`${DIFF_TEXT[d]} 舊快取有 ${oldCnt} 張，本次解析出 0 張（缺失 ${miss} 張）`);
+    } else if (oldCnt >= 10 && miss >= Math.max(5, Math.ceil(oldCnt * 0.25))) {
+      details.push(`${DIFF_TEXT[d]} 舊快取 ${oldCnt} 張驟降至 ${newCnt} 張（缺少 ${miss} 張舊譜面）`);
+    } else if (oldCnt >= 5 && newCnt <= Math.floor(oldCnt * 0.4)) {
+      details.push(`${DIFF_TEXT[d]} 舊快取 ${oldCnt} 張驟降至 ${newCnt} 張（缺少 ${miss} 張舊譜面）`);
+    }
+  }
+
+  if (oldList.length >= 10 && missingTotal >= Math.max(5, Math.ceil(oldList.length * 0.25)) && !details.length) {
+    details.push(`總譜面由 ${oldList.length} 張降至 ${newList.length} 張（缺少 ${missingTotal} 張舊譜面）`);
+  }
+
+  if ((recentPlayFetchFailed || ratingTargetFailed) && newList.length < oldList.length) {
+    details.push(`部分輔助頁面讀取失敗，且總數由 ${oldList.length} 張減少至 ${newList.length} 張`);
+  }
+
+  if (
+    typeof officialRating === 'number' &&
+    officialRating > 0 &&
+    typeof newRatingTotal === 'number' &&
+    oldList.length >= 10 &&
+    newList.length < oldList.length &&
+    missingTotal >= 3 &&
+    officialRating - newRatingTotal >= 300
+  ) {
+    details.push(`本次計算總分 (${newRatingTotal}) 遠低於公式 Rating (${officialRating})，且缺少 ${missingTotal} 張舊譜面`);
+  }
+
+  if (details.length > 0) {
+    return {
+      ok: false,
+      reason: `全量同步保護：偵測到資料異常減少（${details.join('；')}），已保留完整舊快照。如屬刪曲或換版，請確認後選擇強制覆蓋。`,
+      details,
+      missingTotal,
+      missingByDiff,
+      oldDiffCounts,
+      newDiffCounts,
+      allowForceOverride: true,
+    };
+  }
+
+  return {
+    ok: true,
+    reason: '',
+    details: [],
+    missingTotal,
+    missingByDiff,
+    oldDiffCounts,
+    newDiffCounts,
+    allowForceOverride: false,
+  };
 }

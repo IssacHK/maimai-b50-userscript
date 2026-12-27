@@ -5,19 +5,21 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
-import { ChartType, Difficulty, PC_CACHE_TTL_MS, STORAGE_PREFIX } from '../src/constants.mjs';
+import { CLEAR_GEN_KEY, ChartType, Difficulty, PC_CACHE_TTL_MS, STORAGE_PREFIX } from '../src/constants.mjs';
 import {
   clearCoverCache,
+  createCoverLoadSession,
   loadCoverFast,
   loadImagesPool,
   prewarmB50CoversIdle,
 } from '../src/cover-cache.mjs';
 import { SongDatabase, fetchArcadesFast, fetchDxrMetaFast, loadSongDatabase } from '../src/db.mjs';
-import { mergePlaylogsIntoState, verifyDeltaConsistency } from '../src/delta-sync.mjs';
+import { mergePlaylogsIntoState, validateFullSyncSnapshot, verifyDeltaConsistency } from '../src/delta-sync.mjs';
 import { analyzeRating } from '../src/rating.mjs';
 import {
   clearScraperCaches,
   detectGameVersion,
+  extractProfileFromDoc,
   fetchDifficultyScores,
   fetchRecentPlays,
   fetchSongGenreByIdx,
@@ -29,8 +31,10 @@ import {
   getCacheEpoch,
   getScopedStorageKey,
   lsGet,
+  lsRemoveByPrefix,
   lsSet,
   migrateLegacyUnscopedPlayerData,
+  readPersistedClearGen,
   saveCachedWithTTL,
   trySaveBootMeta,
 } from '../src/storage.mjs';
@@ -881,7 +885,7 @@ test('[P2 #15] iOS Safari clipboard fallback configures textarea safely and repo
   assert.deepEqual(okRes, { ok: true, method: 'execCommand' });
 });
 
-test('[P2 #16 & #17] workflow restricts contents: write to refresh-data job and README reflects v2.0.1 caveats', () => {
+test('[P2 #16 & #17] workflow restricts contents: write to refresh-data job and README reflects v2.0.2 caveats', () => {
   const wf = fs.readFileSync(path.join(ROOT, '.github/workflows/update-data.yml'), 'utf8');
   assert.match(wf, /^permissions:\s*\n\s+contents:\s*read/m);
   const testBlock = wf.split('refresh-data:')[0];
@@ -891,17 +895,22 @@ test('[P2 #16 & #17] workflow restricts contents: write to refresh-data job and 
   assert.match(refreshBlock, /contents:\s*write/);
 
   const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
-  assert.match(readme, /v2\.0\.1/);
+  assert.match(readme, /v2\.0\.2/);
   assert.match(readme, /50 場/);
   assert.match(readme, /第三方/);
   assert.match(readme, /localStorage/);
+  assert.match(readme, /clear_gen_v1/);
+  assert.match(readme, /crossorigin="anonymous"/);
+  assert.match(readme, /零 Cookie/);
+  assert.match(readme, /同名/);
+  assert.doesNotMatch(readme, /不含 cookies \/ referrer/);
   assert.doesNotMatch(readme, /跨重開瀏覽器免重載/);
 });
 
 test('sandboxed bundled userscript enforces empty-state clear cache, passive gap freeze, and pagination over 400 rows', async () => {
   const code = fs.readFileSync(path.join(ROOT, 'maimai-b50-private.user.js'), 'utf8');
   // 確認關鍵修復已打包入最終 userscript
-  assert.match(code, /@version\s+2\.0\.1/);
+  assert.match(code, /@version\s+2\.0\.2/);
   assert.match(code, /btn-clear-cache-empty/);
   assert.match(code, /chk-third-party-covers/);
   assert.match(code, /btn-tbl-next/);
@@ -909,11 +918,14 @@ test('sandboxed bundled userscript enforces empty-state clear cache, passive gap
   assert.match(code, /btn-tbl-all/);
   assert.match(code, /openManualCopyModal/);
   assert.match(code, /playlog_gap_v1/);
+  assert.match(code, /clear_gen_v1/);
+  assert.match(code, /crossorigin="anonymous"/);
   assert.doesNotMatch(code, /renderTable\(list\.slice\(0, 400\)\)/);
 
-  // 實跑沙箱：驗證 /record/ 無玩家名稱時拒絕寫入，有玩家名稱＋50場斷層時唔推進 cursor 且寫入 gap 旗標
+  // 實跑沙箱：驗證 /record/ 無玩家名稱時拒絕寫入，有玩家名稱＋50場斷層時唔推進 cursor、唔累加 playCounts 且必須標記 gap
   const lsStore = new Map();
   const aliceScope = buildPlayerScopeKey('intl', { playerName: 'Alice' });
+  const songAKey = getSongKey('SongA', 'POPS', ChartType.DX, Difficulty.MASTER);
   const oldCursor = {
     latestPlayTs: parseMaimaiPlayDate('2026/12/20 12:00'),
     seenFingerprints: ['fp-old'],
@@ -941,8 +953,20 @@ test('sandboxed bundled userscript enforces empty-state clear cache, passive gap
           fcap: 'FC',
           sync: 'FS',
           dxscore: { player: 900, max: 1000, ratio: 0.9 },
+          idx: 'idx_a',
         },
       ],
+    })
+  );
+  lsStore.set(
+    `${STORAGE_PREFIX}${getScopedStorageKey('play_counts_v1', aliceScope)}`,
+    JSON.stringify({
+      expireAt: Date.now() + 86400000 * 29,
+      data: {
+        byKey: { [songAKey]: [42, ''] },
+        byIdx: { idx_a: Date.now() - 86400000 },
+        keyTs: { [songAKey]: Date.now() - 86400000 },
+      },
     })
   );
 
@@ -1015,11 +1039,15 @@ test('sandboxed bundled userscript enforces empty-state clear cache, passive gap
   runScenario({ playerName: null });
   assert.equal(lsStore.has(`${STORAGE_PREFIX}${getScopedStorageKey('playlog_gap_v1', aliceScope)}`), false);
 
-  // 2. 有玩家名稱「Alice」且出現 50 場斷層 -> 唔可以推進 playlogCursor / timestamp，且必須標記 gap
+  // 2. 有玩家名稱「Alice」且出現 50 場斷層（重開 3 次） -> 唔可以推進游標或重複累加 playCounts，且必須標記 gap
+  runScenario({ playerName: 'Alice' });
+  runScenario({ playerName: 'Alice' });
   runScenario({ playerName: 'Alice' });
   const afterGap = JSON.parse(lsStore.get(`${STORAGE_PREFIX}${getScopedStorageKey('scores', aliceScope)}`));
+  const afterPc = JSON.parse(lsStore.get(`${STORAGE_PREFIX}${getScopedStorageKey('play_counts_v1', aliceScope)}`));
   assert.deepEqual(afterGap.playlogCursor, oldCursor);
   assert.equal(afterGap.timestamp, oldTs);
+  assert.equal(afterPc.data.byKey[songAKey][0], 42);
   assert.equal(lsStore.get(`${STORAGE_PREFIX}${getScopedStorageKey('playlog_gap_v1', aliceScope)}`), 'true');
 
   // 3. 實跑沙箱驗證 DB 載入失敗畫面仍有「清除本地快取」按鈕
@@ -1096,10 +1124,11 @@ test('sandboxed bundled userscript enforces empty-state clear cache, passive gap
   await fabEl.onclick();
   assert.match(capturedBodyHtml, /id="btn-clear-cache-empty"/);
   assert.match(capturedBodyHtml, /id="chk-third-party-covers-empty"/);
-  // 點擊空狀態清除快取必須清空 localStorage
+  // 點擊空狀態清除快取必須清空 localStorage 並保留遞增後的 clear_gen_v1
   ls2.setItem(`${STORAGE_PREFIX}garbage`, '1');
   await nodes.get('btn-clear-cache-empty').onclick();
   assert.equal(ls2.getItem(`${STORAGE_PREFIX}garbage`), null);
+  assert.equal(ls2.getItem(`${STORAGE_PREFIX}${CLEAR_GEN_KEY}`), '1');
 });
 
 test('sandboxed bundled userscript enforces partial-sync guard, quota error notice, 0-row playCount, account isolation, and 450-row table pagination', async () => {
@@ -1123,10 +1152,28 @@ test('sandboxed bundled userscript enforces partial-sync guard, quota error noti
         _html: '',
         onclick: null,
         onchange: null,
+        scrollTop: 0,
         get innerHTML() { return this._html; },
         set innerHTML(v) {
           this._html = String(v);
-          if (this.id) htmlById.set(this.id, this._html);
+          if (this.id) {
+            htmlById.set(this.id, this._html);
+            for (const m of this._html.matchAll(/<button[^>]*id="([^"]+)"([^>]*)>/g)) {
+              const btnId = m[1];
+              const attrs = m[2] || '';
+              if (!nodes.has(btnId)) {
+                const bn = mkEl('BUTTON');
+                bn.id = btnId;
+                nodes.set(btnId, bn);
+              }
+              const ds = {};
+              for (const dm of attrs.matchAll(/data-([a-z-]+)="([^"]*)"/g)) {
+                const camel = dm[1].replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+                ds[camel] = dm[2];
+              }
+              nodes.get(btnId).dataset = ds;
+            }
+          }
         },
         classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
         addEventListener() {},
@@ -1256,6 +1303,7 @@ test('sandboxed bundled userscript enforces partial-sync guard, quota error noti
     ls,
     playerName: 'Alice',
     parseImpl: (html) => {
+      if (html === 'HOME_ALICE') return makeFakeDoc({ playerName: 'Alice', officialRating: 290 });
       if (html === 'VALID_MASTER') {
         return makeFakeDoc({
           scoreListRows: [
@@ -1270,6 +1318,7 @@ test('sandboxed bundled userscript enforces partial-sync guard, quota error noti
     },
     fetchImpl: async (url) => {
       const u = String(url);
+      if (u === '/maimai-mobile/home/') return { ok: true, text: async () => 'HOME_ALICE' };
       if (u.includes('diff=3')) return { ok: true, text: async () => 'VALID_MASTER' };
       if (u.includes('diff=2')) return { ok: true, text: async () => 'BROKEN_EXPERT' };
       if (u.includes('musicDetail')) return { ok: true, text: async () => 'DETAIL_ZERO' };
@@ -1305,16 +1354,34 @@ test('sandboxed bundled userscript enforces partial-sync guard, quota error noti
     2
   );
 
-  // D. localStorage 寫入失敗時，同步不應回報成功
+  // D. localStorage 寫入失敗時，同步不應回報成功、不更新 boot_meta_v2 且不清除 gap 旗標
   const lsFull = makeMemoryLocalStorage();
   lsFull.setItem(`${STORAGE_PREFIX}src_bundle_intl_v1`, bundleJson);
-  let blockWrites = false;
+  lsFull.setItem(
+    `${STORAGE_PREFIX}boot_meta_v2`,
+    JSON.stringify({ total: 290, showPageConstants: false, activePlayerScope: aliceScope, region: 'intl', gameVer: 27 })
+  );
+  lsFull.setItem(
+    `${STORAGE_PREFIX}${getScopedStorageKey('scores', aliceScope)}`,
+    JSON.stringify({
+      region: 'intl',
+      gameVer: 27,
+      profile: { playerName: 'Alice', officialRating: 290 },
+      summary: { total: 290 },
+      timestamp: Date.now() - 10000,
+      playlogCursor: null,
+      records: initialRecords,
+    })
+  );
+  lsFull.setItem(`${STORAGE_PREFIX}${getScopedStorageKey('playlog_gap_v1', aliceScope)}`, 'true');
+  let blockScoresOnly = false;
+  const aliceScoresKey = `${STORAGE_PREFIX}${getScopedStorageKey('scores', aliceScope)}`;
   const lsProxy = {
     get length() { return lsFull.length; },
     key: (i) => lsFull.key(i),
     getItem: (k) => lsFull.getItem(k),
     setItem: (k, v) => {
-      if (blockWrites) throw new Error('QuotaExceededError');
+      if (blockScoresOnly && k === aliceScoresKey) throw new Error('QuotaExceededError');
       lsFull.setItem(k, v);
     },
     removeItem: (k) => lsFull.removeItem(k),
@@ -1323,6 +1390,7 @@ test('sandboxed bundled userscript enforces partial-sync guard, quota error noti
     ls: lsProxy,
     playerName: 'Alice',
     parseImpl: (html) => {
+      if (html === 'HOME_ALICE') return makeFakeDoc({ playerName: 'Alice', officialRating: 290 });
       if (html === 'VALID_MASTER') {
         return makeFakeDoc({
           scoreListRows: [
@@ -1331,24 +1399,40 @@ test('sandboxed bundled userscript enforces partial-sync guard, quota error noti
           ],
         });
       }
+      if (html === 'VALID_EXPERT') {
+        return makeFakeDoc({
+          scoreListRows: [
+            makeGenreHeaderRow('POPS'),
+            makeScoreListRow({ songName: 'KeepMeExpert', achievement: 100.5, idx: 'idx_exp' }),
+          ],
+        });
+      }
       return makeFakeDoc({ scoreListRows: [], playlogRows: [] });
     },
     fetchImpl: async (url) => {
-      if (String(url).includes('diff=3')) return { ok: true, text: async () => 'VALID_MASTER' };
+      const u = String(url);
+      if (u === '/maimai-mobile/home/') return { ok: true, text: async () => 'HOME_ALICE' };
+      if (u.includes('diff=3')) return { ok: true, text: async () => 'VALID_MASTER' };
+      if (u.includes('diff=2')) return { ok: true, text: async () => 'VALID_EXPERT' };
       return { ok: true, text: async () => 'EMPTY_VALID' };
     },
   });
+  const totalBeforeQuota = JSON.parse(lsFull.getItem(aliceScoresKey)).summary.total;
   await sQuota.nodes.get('fab').onclick();
-  blockWrites = true;
+  const totalAfterOpen = JSON.parse(lsFull.getItem(`${STORAGE_PREFIX}boot_meta_v2`)).total;
+  assert.ok(totalAfterOpen >= totalBeforeQuota);
+  blockScoresOnly = true;
   await sQuota.nodes.get('btn-fetch').onclick();
   assert.match(sQuota.htmlById.get('body'), /寫入 localStorage 失敗/);
-  assert.doesNotMatch(sQuota.htmlById.get('body'), /已完整同步 1 張譜面成績，下次按更新/);
+  assert.doesNotMatch(sQuota.htmlById.get('body'), /已完整同步/);
+  assert.equal(JSON.parse(lsFull.getItem(`${STORAGE_PREFIX}boot_meta_v2`)).total, totalAfterOpen);
+  assert.equal(lsFull.getItem(`${STORAGE_PREFIX}${getScopedStorageKey('playlog_gap_v1', aliceScope)}`), 'true');
 
-  // E. 表格模式超過 400 張（450 張）可透過分頁／顯示全部檢視到第 450 張
+  // E. 表格模式超過 400 張（480 張）：第 3 頁 (201–300) 按「載入更多 (+100)」必須擴展至 201–400 而不跳回 1–200
   const lsBig = makeMemoryLocalStorage();
   const bigSongs = [];
   const bigRecs = [];
-  for (let i = 1; i <= 450; i++) {
+  for (let i = 1; i <= 480; i++) {
     const name = `PaginatedSong_${i}`;
     bigSongs.push({ debut: 25, name, genre: 'POPS', dx: 1, lv: [5, 8, 11, 13.0] });
     bigRecs.push({
@@ -1383,10 +1467,302 @@ test('sandboxed bundled userscript enforces partial-sync guard, quota error noti
   });
   await sBig.nodes.get('fab').onclick();
   sBig.nodes.get('tab:all').onclick();
-  assert.match(sBig.htmlById.get('results-area'), /顯示第 <b>1–100<\/b> \/ 共 <b>450<\/b> 張/);
-  assert.match(sBig.htmlById.get('results-area'), /PaginatedSong_1/);
-  assert.doesNotMatch(sBig.htmlById.get('results-area'), /PaginatedSong_450/);
+  assert.match(sBig.htmlById.get('results-area'), /顯示第 <b>1–100<\/b> \/ 共 <b>480<\/b> 張/);
+  sBig.nodes.get('btn-tbl-next').onclick();
+  sBig.nodes.get('btn-tbl-next').onclick();
+  assert.match(sBig.htmlById.get('results-area'), /顯示第 <b>201–300<\/b> \/ 共 <b>480<\/b> 張/);
+  sBig.nodes.get('body').scrollTop = 320;
+  sBig.nodes.get('btn-tbl-more').onclick();
+  assert.match(sBig.htmlById.get('results-area'), /顯示第 <b>201–400<\/b> \/ 共 <b>480<\/b> 張/);
+  assert.match(sBig.htmlById.get('results-area'), /PaginatedSong_201/);
+  assert.match(sBig.htmlById.get('results-area'), /PaginatedSong_400/);
+  assert.equal(sBig.nodes.get('body').scrollTop, 320);
   sBig.nodes.get('btn-tbl-all').onclick();
-  assert.match(sBig.htmlById.get('results-area'), /顯示第 <b>1–450<\/b> \/ 共 <b>450<\/b> 張/);
-  assert.match(sBig.htmlById.get('results-area'), /PaginatedSong_450/);
+  assert.match(sBig.htmlById.get('results-area'), /顯示第 <b>1–480<\/b> \/ 共 <b>480<\/b> 張/);
+  assert.match(sBig.htmlById.get('results-area'), /PaginatedSong_480/);
 });
+
+test('[v2.0.2 P0 #1] friend cards are ignored for identity, unknown identity blocks read/write, and stale tab detects home switch', async () => {
+  // 1. /maimai-mobile/friend/ 與好友卡片 .name_block 不得用於識別本人
+  const friendCard = {
+    parentElement: {
+      parentElement: null,
+      querySelector: (s) => (s === 'img.friend_favorite_icon' ? {} : null),
+    },
+    closest: (sel) => (sel.includes('friend_block') ? {} : null),
+    textContent: 'FriendOne',
+  };
+  const friendDoc = {
+    querySelector: (s) => (s === '.name_block' ? friendCard : null),
+    querySelectorAll: (s) => (s === '.name_block' ? [friendCard] : []),
+  };
+  assert.equal(extractProfileFromDoc(friendDoc, '/maimai-mobile/friend/').playerName, null);
+  assert.equal(extractProfileFromDoc(friendDoc, '/maimai-mobile/home/').playerName, null);
+
+  // 2. 沙箱驗證 unknown identity 與 stale tab A -> home B 與 same-name rating 落差確認
+  const code = fs.readFileSync(path.join(ROOT, 'maimai-b50-private.user.js'), 'utf8');
+  const aliceScope = buildPlayerScopeKey('intl', { playerName: 'PlayerA' });
+  const ls = makeMemoryLocalStorage();
+  const baseRecords = Array.from({ length: 35 }, (_, i) => ({
+    songName: `S${i}`,
+    genre: 'POPS',
+    chartType: ChartType.DX,
+    difficulty: Difficulty.MASTER,
+    achievement: 99,
+    fcap: null,
+    sync: null,
+    dxscore: null,
+    idx: `i${i}`,
+  }));
+  ls.setItem(
+    `${STORAGE_PREFIX}boot_meta_v2`,
+    JSON.stringify({ total: 9464, showPageConstants: false, activePlayerScope: aliceScope, region: 'intl', gameVer: 27 })
+  );
+  ls.setItem(
+    `${STORAGE_PREFIX}${getScopedStorageKey('scores', aliceScope)}`,
+    JSON.stringify({
+      region: 'intl',
+      gameVer: 27,
+      profile: { playerName: 'PlayerA', officialRating: 9464 },
+      summary: { total: 9464 },
+      timestamp: Date.now() - 10000,
+      playlogCursor: null,
+      records: baseRecords,
+    })
+  );
+  ls.setItem(
+    `${STORAGE_PREFIX}src_bundle_intl_v1`,
+    JSON.stringify({
+      expireAt: Date.now() + 86400000,
+      data: {
+        source: 'bundle',
+        region: 'intl',
+        songs: baseRecords.map((r) => ({ debut: 25, name: r.songName, genre: 'POPS', dx: 1, lv: [5, 8, 11, 13.0] })),
+      },
+    })
+  );
+
+  const runUi = ({ domName, domRating = 9464, homeName, homeRating = 9464, pathname = '/maimai-mobile/home/' }) => {
+    const nodes = new Map();
+    const htmlById = new Map();
+    let homeFetchCount = 0;
+    const mkEl = (tag) => ({
+      tagName: String(tag || 'DIV').toUpperCase(),
+      id: '',
+      textContent: '',
+      className: '',
+      style: {},
+      dataset: {},
+      children: [],
+      _html: '',
+      onclick: null,
+      get innerHTML() { return this._html; },
+      set innerHTML(v) {
+        this._html = String(v);
+        if (this.id) htmlById.set(this.id, this._html);
+        for (const m of this._html.matchAll(/<button[^>]*id="([^"]+)"/g)) {
+          if (!nodes.has(m[1])) {
+            const b = mkEl('BUTTON');
+            b.id = m[1];
+            nodes.set(m[1], b);
+          }
+        }
+      },
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
+      addEventListener() {},
+      appendChild(c) { return c; },
+      querySelectorAll: () => [],
+      attachShadow() {
+        const reg = (id) => {
+          const n = mkEl('DIV');
+          n.id = id;
+          nodes.set(id, n);
+          return n;
+        };
+        ['header', 'db-bar', 'body', 'detail-backdrop', 'detail-card', 'poster-backdrop', 'poster-card', 'backdrop', 'modal', 'fab', 'fab-rt', 'toast', 'results-area'].forEach(reg);
+        return { innerHTML: '', appendChild() {}, getElementById: (id) => (nodes.has(id) ? nodes.get(id) : reg(id)) };
+      },
+    });
+    const fakeDoc = makeFakeDoc({ playerName: domName, officialRating: domRating, gameVer: 27 });
+    fakeDoc.body = mkEl('body');
+    fakeDoc.head = mkEl('head');
+    fakeDoc.createElement = mkEl;
+    fakeDoc.getElementById = () => null;
+    fakeDoc.addEventListener = () => {};
+    const sandbox = {
+      console,
+      setTimeout: (fn, ms) => { if (ms <= 500) queueMicrotask(fn); return 1; },
+      clearTimeout: () => {},
+      DOMParser: class {
+        parseFromString(html) {
+          if (html === 'HOME') return makeFakeDoc({ playerName: homeName, officialRating: homeRating });
+          return makeFakeDoc({ scoreListRows: [], playlogRows: [] });
+        }
+      },
+      fetch: async (url) => {
+        if (url === '/maimai-mobile/home/') {
+          homeFetchCount++;
+          return { ok: true, text: async () => 'HOME' };
+        }
+        return { ok: true, text: async () => 'EMPTY' };
+      },
+      location: { origin: 'https://maimaidx-eng.com', pathname, search: '' },
+      localStorage: ls,
+      document: fakeDoc,
+      addEventListener() {},
+    };
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.top = sandbox;
+    vm.runInNewContext(code, sandbox);
+    return { nodes, htmlById, getHomeFetches: () => homeFetchCount };
+  };
+
+  // unknown identity
+  const u = runUi({ domName: null, domRating: null, homeName: null, homeRating: null, pathname: '/maimai-mobile/record/musicDetail/?idx=i0' });
+  await u.nodes.get('fab').onclick();
+  assert.doesNotMatch(u.htmlById.get('body'), /id="btn-exp-json"/);
+  assert.doesNotMatch(u.htmlById.get('body'), /同公式完全一致/);
+  await u.nodes.get('btn-fetch').onclick();
+  assert.equal(u.getHomeFetches(), 1);
+  assert.equal(JSON.parse(ls.getItem(`${STORAGE_PREFIX}${getScopedStorageKey('scores', aliceScope)}`)).records[0].achievement, 99);
+
+  // stale tab A -> home B
+  const s = runUi({ domName: 'PlayerA', domRating: 9464, homeName: 'PlayerB', homeRating: 1234 });
+  await s.nodes.get('fab').onclick();
+  await s.nodes.get('btn-fetch').onclick();
+  assert.equal(s.getHomeFetches(), 1);
+  assert.match(s.htmlById.get('body'), /登入帳號已變更/);
+  assert.equal(JSON.parse(ls.getItem(`${STORAGE_PREFIX}${getScopedStorageKey('scores', aliceScope)}`)).records.length, 35);
+
+  // same name rating mismatch -> prompts confirmation, does not expose/export until confirmed
+  const sn = runUi({ domName: 'PlayerA', domRating: 1234, homeName: 'PlayerA', homeRating: 1234 });
+  await sn.nodes.get('fab').onclick();
+  assert.match(sn.htmlById.get('body'), /id="btn-confirm-identity"/);
+  assert.match(sn.htmlById.get('body'), /id="btn-new-local-profile"/);
+  assert.doesNotMatch(sn.htmlById.get('body'), /id="btn-exp-json"/);
+  assert.equal(JSON.parse(ls.getItem(`${STORAGE_PREFIX}${getScopedStorageKey('scores', aliceScope)}`)).records.length, 35);
+});
+
+test('[v2.0.2 P0 #2 & #14] persisted clear_gen_v1 blocks cross-tab write-back, and cover session cancels export / disables third-party live', async () => {
+  const ls = makeMemoryLocalStorage();
+  const idb = makeFakeIndexedDb();
+
+  await withGlobals(
+    {
+      localStorage: ls,
+      indexedDB: idb,
+      createImageBitmap: async () => ({ width: 64, height: 64, close() {} }),
+    },
+    async () => {
+      // 1. 跨分頁 clear_gen_v1：Tab 1 捕獲 epoch=0，Tab 2 清除並遞增至 1，Tab 1 寫入必須被擋
+      const tab1Epoch = getCacheEpoch();
+      lsSet('scores__p_test', { records: [{ songName: 'Old' }] }, tab1Epoch);
+      const nextGen = bumpCacheEpoch({ persist: true });
+      lsRemoveByPrefix({ preserveClearGen: true });
+      assert.equal(readPersistedClearGen(), nextGen);
+      assert.equal(lsSet('scores__p_test', { records: [{ songName: 'Stale' }] }, tab1Epoch), false);
+      assert.equal(lsGet('scores__p_test'), null);
+
+      // 2. 匯出途中清除封面快取：共用同一個 session，剩餘項目不得再發請求或寫入 IDB
+      let fetchCalls = 0;
+      const resolvers = [];
+      globalThis.fetch = (url, opts) => {
+        fetchCalls++;
+        return new Promise((resolve) => {
+          const done = () =>
+            resolve({
+              ok: true,
+              blob: async () => new Blob([new Uint8Array(128)], { type: 'image/png' }),
+            });
+          if (opts?.signal) {
+            opts.signal.addEventListener('abort', () => resolve({ ok: false }));
+          }
+          resolvers.push(done);
+        });
+      };
+
+      const entries = Array.from({ length: 6 }, (_, i) => ({
+        key: `k${i}`,
+        coverUrls: { primary: `https://otoge-db.net/maimai/jacket/c${i}.png` },
+      }));
+      const clearSession = createCoverLoadSession({ allowThirdParty: true });
+      const clearPool = loadImagesPool(entries, 2, null, { session: clearSession });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(fetchCalls, 2);
+      await clearCoverCache();
+      clearSession.cancel();
+      resolvers.splice(0).forEach((fn) => fn());
+      await clearPool;
+      assert.equal(fetchCalls, 2);
+      assert.equal(idb._store.size, 0);
+
+      // 3. 匯出途中關閉第三方封面：剩餘項目立即改為佔位符（null），不再排新請求
+      fetchCalls = 0;
+      let allowTp = true;
+      const tpSession = createCoverLoadSession({ isThirdPartyAllowed: () => allowTp });
+      const tpPool = loadImagesPool(entries, 2, null, { session: tpSession });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(fetchCalls, 2);
+      allowTp = false;
+      resolvers.splice(0).forEach((fn) => fn());
+      const resMap = await tpPool;
+      assert.equal(fetchCalls, 2);
+      for (let i = 0; i < 6; i++) {
+        assert.equal(resMap.get(`k${i}`), null);
+      }
+      assert.equal(idb._store.size, 0);
+    }
+  );
+});
+
+test('[v2.0.2 P0 #3] validateFullSyncSnapshot blocks 35->1 and 35->0 drops while allowing legitimately empty difficulties', () => {
+  const mk = (n, diff = Difficulty.MASTER) =>
+    Array.from({ length: n }, (_, i) => ({
+      songName: `Song_${diff}_${i}`,
+      genre: 'POPS',
+      chartType: ChartType.DX,
+      difficulty: diff,
+      achievement: 99,
+    }));
+
+  // 35 -> 1 MASTER（有效 HTML 框架但殘缺）
+  const drop35to1 = validateFullSyncSnapshot({
+    oldRecords: mk(35, Difficulty.MASTER),
+    newRecords: mk(1, Difficulty.MASTER),
+    officialRating: 9464,
+    newRatingTotal: 286,
+  });
+  assert.equal(drop35to1.ok, false);
+  assert.equal(drop35to1.allowForceOverride, true);
+  assert.equal(drop35to1.missingTotal, 34);
+
+  // 35 -> 0 MASTER
+  const drop35to0 = validateFullSyncSnapshot({
+    oldRecords: mk(35, Difficulty.MASTER),
+    newRecords: mk(1, Difficulty.EXPERT),
+    officialRating: 9464,
+    newRatingTotal: 200,
+  });
+  assert.equal(drop35to0.ok, false);
+  assert.match(drop35to0.reason, /MASTER/);
+
+  // 正常無成績難度（Re:MASTER 0 -> 0，MASTER 35 -> 35）
+  const emptyOk = validateFullSyncSnapshot({
+    oldRecords: mk(35, Difficulty.MASTER),
+    newRecords: mk(35, Difficulty.MASTER),
+    officialRating: 9464,
+    newRatingTotal: 9464,
+  });
+  assert.equal(emptyOk.ok, true);
+
+  // 少量合理刪曲（35 -> 33，公式分接近）
+  const smallRemovalOk = validateFullSyncSnapshot({
+    oldRecords: mk(35, Difficulty.MASTER),
+    newRecords: mk(33, Difficulty.MASTER),
+    officialRating: 9400,
+    newRatingTotal: 9380,
+  });
+  assert.equal(smallRemovalOk.ok, true);
+});
+

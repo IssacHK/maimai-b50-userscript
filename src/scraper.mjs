@@ -149,10 +149,55 @@ export function extractDxScore(row) {
   return { player, max, ratio: player / max };
 }
 
-export function extractProfileFromDoc(doc) {
+function isInsideFriendCard(el) {
+  if (!el) return false;
+  if (typeof el.closest === 'function') {
+    if (el.closest('.friend_block, .friend_vs_friend_block, .w_450.m_15.p_3.f_0')) return true;
+  }
+  let cur = el.parentElement;
+  let depth = 0;
+  while (cur && depth < 5) {
+    if (typeof cur.querySelector === 'function') {
+      if (cur.querySelector('img.friend_favorite_icon')) return true;
+      if (cur.querySelector('input[name="idx"]') && cur.querySelector('.friend_comment_block, .comment_block')) {
+        return true;
+      }
+    }
+    cur = cur.parentElement;
+    depth++;
+  }
+  return false;
+}
+
+export function extractProfileFromDoc(doc, currentPath = '') {
   if (!doc || !doc.querySelector) return { playerName: null, officialRating: null };
-  const nameEl = doc.querySelector('.name_block');
-  const ratingEl = doc.querySelector('.rating_block');
+  // 好友清單／好友詳情／對戰頁的 .name_block 屬於好友而非本人，禁止用於識別自己帳號
+  if (typeof currentPath === 'string' && currentPath.startsWith('/maimai-mobile/friend/')) {
+    return { playerName: null, officialRating: null };
+  }
+  let nameEl = null;
+  let ratingEl = null;
+  if (typeof doc.querySelectorAll === 'function') {
+    const names = Array.from(doc.querySelectorAll('.name_block'));
+    if (names.length > 0) {
+      nameEl = names.find((el) => !isInsideFriendCard(el)) || null;
+    } else {
+      const single = doc.querySelector('.name_block');
+      nameEl = single && !isInsideFriendCard(single) ? single : null;
+    }
+    const ratings = Array.from(doc.querySelectorAll('.rating_block'));
+    if (ratings.length > 0) {
+      ratingEl = ratings.find((el) => !isInsideFriendCard(el)) || null;
+    } else {
+      const singleR = doc.querySelector('.rating_block');
+      ratingEl = singleR && !isInsideFriendCard(singleR) ? singleR : null;
+    }
+  } else {
+    const single = doc.querySelector('.name_block');
+    nameEl = single && !isInsideFriendCard(single) ? single : null;
+    const singleR = doc.querySelector('.rating_block');
+    ratingEl = singleR && !isInsideFriendCard(singleR) ? singleR : null;
+  }
   const playerName = getText(nameEl) || null;
   const ratingTxt = getText(ratingEl);
   const officialRating = ratingTxt ? parseInt(ratingTxt.replace(/[^\d]/g, ''), 10) : null;

@@ -1,22 +1,60 @@
 import {
   BOOT_META_KEY,
   CACHE_TTL_MS,
+  CLEAR_GEN_KEY,
   MAX_AUX_CACHE_BYTES,
   STORAGE_PREFIX,
 } from './constants.mjs';
 
 let cacheEpoch = 0;
 
+export function readPersistedClearGen() {
+  try {
+    if (typeof localStorage === 'undefined') return 0;
+    const raw = localStorage.getItem(STORAGE_PREFIX + CLEAR_GEN_KEY);
+    if (raw === null) return 0;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) && n >= 0 ? n : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writePersistedClearGen(val) {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    localStorage.setItem(STORAGE_PREFIX + CLEAR_GEN_KEY, String(val));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function syncCacheEpochFromStorage() {
+  const persisted = readPersistedClearGen();
+  const changed = persisted > cacheEpoch;
+  if (changed) cacheEpoch = persisted;
+  return { epoch: cacheEpoch, changed };
+}
+
 export function getCacheEpoch() {
+  const persisted = readPersistedClearGen();
+  if (persisted > cacheEpoch) cacheEpoch = persisted;
   return cacheEpoch;
 }
 
-export function bumpCacheEpoch() {
-  cacheEpoch += 1;
+export function bumpCacheEpoch({ persist = false } = {}) {
+  const base = Math.max(cacheEpoch, readPersistedClearGen());
+  cacheEpoch = base + 1;
+  if (persist) {
+    writePersistedClearGen(cacheEpoch);
+  }
   return cacheEpoch;
 }
 
 export function isCurrentCacheEpoch(epoch) {
+  const persisted = readPersistedClearGen();
+  if (persisted > cacheEpoch) cacheEpoch = persisted;
   return epoch === cacheEpoch;
 }
 
@@ -32,7 +70,7 @@ export function lsGet(key, fallback = null) {
 }
 
 export function lsSet(key, val, guardEpoch = null) {
-  if (guardEpoch !== null && guardEpoch !== cacheEpoch) return false;
+  if (guardEpoch !== null && !isCurrentCacheEpoch(guardEpoch)) return false;
   try {
     if (typeof localStorage === 'undefined') return false;
     localStorage.setItem(STORAGE_PREFIX + key, JSON.stringify(val));
@@ -43,7 +81,8 @@ export function lsSet(key, val, guardEpoch = null) {
   }
 }
 
-export function lsRemove(key) {
+export function lsRemove(key, guardEpoch = null) {
+  if (guardEpoch !== null && !isCurrentCacheEpoch(guardEpoch)) return false;
   try {
     if (typeof localStorage === 'undefined') return false;
     localStorage.removeItem(STORAGE_PREFIX + key);
@@ -53,13 +92,16 @@ export function lsRemove(key) {
   }
 }
 
-export function lsRemoveByPrefix() {
+export function lsRemoveByPrefix({ preserveClearGen = true } = {}) {
   try {
     if (typeof localStorage === 'undefined') return false;
+    const clearGenFullKey = STORAGE_PREFIX + CLEAR_GEN_KEY;
     const toRemove = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && k.startsWith(STORAGE_PREFIX)) toRemove.push(k);
+      if (!k || !k.startsWith(STORAGE_PREFIX)) continue;
+      if (preserveClearGen && k === clearGenFullKey) continue;
+      toRemove.push(k);
     }
     toRemove.forEach((k) => localStorage.removeItem(k));
     return true;
@@ -92,7 +134,7 @@ export function saveCachedWithSizeGuard(
   guardEpoch = null,
   explicitExpireAt = null
 ) {
-  if (guardEpoch !== null && guardEpoch !== cacheEpoch) return false;
+  if (guardEpoch !== null && !isCurrentCacheEpoch(guardEpoch)) return false;
   try {
     if (typeof localStorage === 'undefined') return false;
     const expireAt = typeof explicitExpireAt === 'number' ? explicitExpireAt : Date.now() + ttlMs;
@@ -118,6 +160,36 @@ export function saveCachedWithSizeGuard(
 export function getScopedStorageKey(baseKey, scopeId) {
   if (!scopeId) return baseKey;
   return `${baseKey}__p_${scopeId}`;
+}
+
+export function listStoredPlayerScopes() {
+  const results = [];
+  try {
+    if (typeof localStorage === 'undefined') return results;
+    const prefix = `${STORAGE_PREFIX}scores__p_`;
+    for (let i = 0; i < localStorage.length; i++) {
+      const fullKey = localStorage.key(i);
+      if (!fullKey || !fullKey.startsWith(prefix)) continue;
+      const scopeId = fullKey.slice(prefix.length);
+      if (!scopeId) continue;
+      try {
+        const parsed = JSON.parse(localStorage.getItem(fullKey) || 'null');
+        if (!parsed || !Array.isArray(parsed.records)) continue;
+        results.push({
+          scopeId,
+          playerName: parsed.profile?.playerName || null,
+          region: parsed.region || (scopeId.startsWith('jp_') || scopeId === 'legacy_jp' ? 'jp' : 'intl'),
+          recordCount: parsed.records.length,
+          total: typeof parsed.summary?.total === 'number' ? parsed.summary.total : null,
+          timestamp: parsed.timestamp || null,
+          isLegacy: scopeId.startsWith('legacy_'),
+          isManualSlot: scopeId.includes('_slot_'),
+        });
+      } catch {}
+    }
+  } catch {}
+  results.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+  return results;
 }
 
 export function migrateLegacyUnscopedPlayerData(buildScopeFn, defaultRegion = 'intl') {
@@ -203,7 +275,7 @@ export function loadBootMeta(defaultRegion) {
 }
 
 export function trySaveBootMeta(patch, guardEpoch = null) {
-  if (guardEpoch !== null && guardEpoch !== cacheEpoch) {
+  if (guardEpoch !== null && !isCurrentCacheEpoch(guardEpoch)) {
     return { ok: false, data: null };
   }
   const cur = lsGet(BOOT_META_KEY, {}) || {};

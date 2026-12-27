@@ -1,5 +1,6 @@
 import {
   ALLOWED_ORIGINS,
+  CLEAR_GEN_KEY,
   COUNTRY_LABELS,
   COUNTRY_PRIORITY,
   ChartType,
@@ -23,11 +24,15 @@ import {
   RATING_TARGET_PATH,
   SELF_SCORE_URLS,
   SOURCE_LABELS,
+  STORAGE_PREFIX,
   SUPPORTED_VERSIONS,
+  SYNC_CHANNEL_NAME,
 } from './constants.mjs';
 import {
+  abortActiveThirdPartyCoverRequests,
   cancelCoverPrewarm,
   clearCoverCache,
+  createCoverLoadSession,
   prewarmB50CoversIdle,
 } from './cover-cache.mjs';
 import {
@@ -39,6 +44,7 @@ import {
 import {
   mergePlaylogsIntoState,
   mergeScorePageIntoRecords,
+  validateFullSyncSnapshot,
   verifyDeltaConsistency,
 } from './delta-sync.mjs';
 import {
@@ -88,6 +94,7 @@ import {
   getCacheEpoch,
   getScopedStorageKey,
   isCurrentCacheEpoch,
+  listStoredPlayerScopes,
   loadBootMeta,
   loadCachedWithTTL,
   lsGet,
@@ -97,6 +104,7 @@ import {
   migrateLegacyUnscopedPlayerData,
   saveCachedWithSizeGuard,
   saveCachedWithTTL,
+  syncCacheEpochFromStorage,
   trySaveBootMeta,
 } from './storage.mjs';
 import { FAB_STYLES, MODAL_STYLES } from './styles.mjs';
@@ -152,6 +160,16 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
     let passiveCapturedOnce = false;
     let legacyMigratedOnce = false;
     let hydratedScopeId = null;
+    let activeExportSession = null;
+    const confirmedScopesInSession = new Set();
+    let syncChannel = null;
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      } catch {
+        syncChannel = null;
+      }
+    }
 
     const state = {
       open: false,
@@ -182,6 +200,12 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       dbVer: LATEST_DB_VERSION,
       activePlayerScope: bootMeta.activePlayerScope || null,
       hasUnnamedLegacyCache: false,
+      identityStatus: 'pending',
+      identityWarning: '',
+      identityDomProfile: null,
+      manualProfileSelected: false,
+      availableLocalProfiles: [],
+      pendingPartialSync: null,
       playlogGapDetected: false,
       rawRecords: [],
       profile: { playerName: null, officialRating: null },
@@ -244,6 +268,8 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       tablePage: 1,
       tablePageSize: 100,
       tableShowAll: false,
+      tableRangeStart: null,
+      tableRangeEnd: null,
     };
 
     const displayedRecordsMap = new Map();
@@ -315,7 +341,40 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       state.friendsList = null;
       state.tablePage = 1;
       state.tableShowAll = false;
+      state.tableRangeStart = null;
+      state.tableRangeEnd = null;
+      state.pendingPartialSync = null;
       hydratedScopeId = null;
+    }
+
+    function cancelActiveExportSession() {
+      if (activeExportSession) {
+        try { activeExportSession.cancel(); } catch {}
+        activeExportSession = null;
+      }
+      state.posterGenerating = false;
+    }
+
+    function makeAppCoverSession(allowStatic = state.loadThirdPartyCovers, opEpoch = getCacheEpoch()) {
+      return createCoverLoadSession({
+        allowThirdParty: allowStatic,
+        isThirdPartyAllowed: () => Boolean(state.loadThirdPartyCovers),
+        isGlobalEpochValid: () => isCurrentCacheEpoch(opEpoch),
+      });
+    }
+
+    function refreshLocalProfilesList() {
+      state.availableLocalProfiles = listStoredPlayerScopes();
+    }
+
+    function isSameNameRatingSuspicious(scopeId, domProfile) {
+      if (!scopeId || typeof domProfile?.officialRating !== 'number') return false;
+      const existing = lsGet(getScopedStorageKey('scores', scopeId), null);
+      const cachedTotal = existing?.summary?.total;
+      if (!existing || !Array.isArray(existing.records) || !existing.records.length) return false;
+      if (typeof cachedTotal !== 'number') return false;
+      // 注意：官方 Rating 並非身分鍵；僅喺差距極大時提示玩家確認是否切換咗同名帳號
+      return Math.abs(cachedTotal - domProfile.officialRating) >= 500;
     }
 
     function ensurePrefsLoaded() {
@@ -429,24 +488,45 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
 
     function resolveActivePlayerScope(domProfile, region = getRegionFromOrigin()) {
       const reg = region === 'jp' ? 'jp' : 'intl';
-      const mig = ensureLegacyMigrated(reg);
-      const nextScope = buildPlayerScopeKey(reg, domProfile);
+      ensureLegacyMigrated(reg);
+      refreshLocalProfilesList();
+      state.identityDomProfile = domProfile || { playerName: null, officialRating: null };
+      const baseScope = buildPlayerScopeKey(reg, domProfile);
       let switched = false;
 
-      if (nextScope) {
-        if (state.activePlayerScope && state.activePlayerScope !== nextScope) {
+      if (baseScope) {
+        const targetScope =
+          state.manualProfileSelected &&
+          state.activePlayerScope &&
+          state.activePlayerScope.startsWith(`${reg}_slot_`)
+            ? state.activePlayerScope
+            : baseScope;
+
+        if (!confirmedScopesInSession.has(targetScope) && isSameNameRatingSuspicious(targetScope, domProfile)) {
+          const existing = lsGet(getScopedStorageKey('scores', targetScope), null);
+          resetPlayerScopedState();
+          state.activePlayerScope = targetScope;
+          state.identityStatus = 'needs_confirm';
+          state.identityWarning = `官網未提供唯一玩家 ID；同名玩家「${domProfile.playerName}」嘅本地快取（${existing?.summary?.total ?? '-'}）與目前頁面公式 Rating（${domProfile.officialRating}）差距較大。為防混帳，已暫停自動顯示、匯出與合併，請先確認是否本人或建立獨立本機檔案。`;
+          updateFab();
+          return { scopeId: targetScope, hasIdentity: true, needsConfirm: true, switched: false };
+        }
+
+        if (state.activePlayerScope && state.activePlayerScope !== targetScope) {
           resetPlayerScopedState();
           switched = true;
         }
-        state.activePlayerScope = nextScope;
-        if (hydratedScopeId !== nextScope) {
-          loadScopeDataIntoState(nextScope);
+        state.activePlayerScope = targetScope;
+        if (hydratedScopeId !== targetScope) {
+          loadScopeDataIntoState(targetScope);
         }
         if (domProfile?.playerName) {
           state.profile.playerName = domProfile.playerName;
         }
+        state.identityStatus = 'verified';
+        state.identityWarning = '';
         trySaveBootMeta({
-          activePlayerScope: nextScope,
+          activePlayerScope: targetScope,
           total: typeof state.ratingData?.total === 'number' ? state.ratingData.total : null,
           region: state.region,
           gameVer: state.gameVer,
@@ -455,27 +535,93 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         if (switched && modalMounted) {
           showToast(`已切換帳號：${domProfile.playerName}（已隔離舊帳號快取）`);
         }
-        return { scopeId: nextScope, hasIdentity: true, switched };
+        return { scopeId: targetScope, hasIdentity: true, needsConfirm: false, switched };
       }
 
-      // 當前頁面 DOM 無玩家身分時，僅作顯示舊快取，禁止被動寫入混合帳號
-      const fallbackScope = state.activePlayerScope || mig.scopeId || null;
-      if (fallbackScope && hydratedScopeId !== fallbackScope) {
-        state.activePlayerScope = fallbackScope;
-        loadScopeDataIntoState(fallbackScope);
+      // 當前頁面 DOM 無玩家身分：嚴禁回退讀取或顯示上次玩家快取（避免混帳與誤覆蓋）
+      if (state.manualProfileSelected && state.activePlayerScope && state.identityStatus === 'manual') {
+        if (hydratedScopeId !== state.activePlayerScope) {
+          loadScopeDataIntoState(state.activePlayerScope);
+        }
         updateFab();
+        return { scopeId: state.activePlayerScope, hasIdentity: false, needsConfirm: false, switched: false, manualView: true };
       }
-      return { scopeId: fallbackScope, hasIdentity: false, switched: false };
+      resetPlayerScopedState();
+      state.activePlayerScope = null;
+      state.identityStatus = 'unknown';
+      state.identityWarning = '未能從目前頁面識別玩家身分，已暫停自動讀取、顯示與匯出，以避免混用其他帳號資料。';
+      updateFab();
+      return { scopeId: null, hasIdentity: false, needsConfirm: false, switched: false };
+    }
+
+    function confirmCurrentIdentityAndLoad(scopeId) {
+      if (!scopeId) return;
+      confirmedScopesInSession.add(scopeId);
+      state.activePlayerScope = scopeId;
+      state.identityStatus = 'verified';
+      state.identityWarning = '';
+      loadScopeDataIntoState(scopeId);
+      if (state.identityDomProfile?.playerName) {
+        state.profile.playerName = state.identityDomProfile.playerName;
+      }
+      trySaveBootMeta({
+        activePlayerScope: scopeId,
+        total: typeof state.ratingData?.total === 'number' ? state.ratingData.total : null,
+        region: state.region,
+        gameVer: state.gameVer,
+      });
+      updateFab();
+      showToast('已確認本機玩家檔案');
+      render();
+      if (state.rawRecords.length && (!state.ratingData || !state.ratingData.newRecords)) {
+        ensureDbAndRecalc(true);
+      }
+    }
+
+    function selectManualLocalProfile(scopeId) {
+      if (!scopeId) return;
+      resetPlayerScopedState();
+      state.activePlayerScope = scopeId;
+      state.manualProfileSelected = true;
+      confirmedScopesInSession.add(scopeId);
+      loadScopeDataIntoState(scopeId);
+      state.identityStatus = state.identityDomProfile?.playerName ? 'verified' : 'manual';
+      state.identityWarning = state.identityDomProfile?.playerName
+        ? ''
+        : '目前為手動選取本地檔案檢視模式；同步更新前仍會重新核實登入帳號。';
+      updateFab();
+      render();
+      if (state.rawRecords.length && (!state.ratingData || !state.ratingData.newRecords)) {
+        ensureDbAndRecalc(true);
+      }
+    }
+
+    function createNewLocalProfileSlot() {
+      const reg = getRegionFromOrigin() === 'jp' ? 'jp' : 'intl';
+      const slotId = `${reg}_slot_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      resetPlayerScopedState();
+      state.activePlayerScope = slotId;
+      state.manualProfileSelected = true;
+      confirmedScopesInSession.add(slotId);
+      state.identityStatus = state.identityDomProfile?.playerName ? 'verified' : 'unknown';
+      state.identityWarning = '';
+      if (state.identityDomProfile?.playerName) {
+        state.profile.playerName = state.identityDomProfile.playerName;
+      }
+      updateFab();
+      showToast('已建立獨立本機玩家檔案，請按擷取建立此帳號資料');
+      render();
     }
 
     function hydrateScoresCache(domProfile = null) {
-      const prof = domProfile || extractProfileFromDoc(document);
+      const prof = domProfile || extractProfileFromDoc(document, path);
       return resolveActivePlayerScope(prof, getRegionFromOrigin());
     }
 
     function hydrateAllLocalCaches() {
       if (cachesHydrated) return;
       cachesHydrated = true;
+      syncCacheEpochFromStorage();
       ensurePrefsLoaded();
       hydrateScoresCache();
       const cachedDxrMeta = loadCachedWithTTL('src_dxr_meta_v1');
@@ -490,69 +636,73 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
     }
 
     function persistPlaylogGapFlag(flag, expectedEpoch = null, scopeId = state.activePlayerScope) {
+      if (expectedEpoch !== null && !isCurrentCacheEpoch(expectedEpoch)) return false;
       state.playlogGapDetected = Boolean(flag);
       if (!scopeId) return false;
       const key = getScopedStorageKey('playlog_gap_v1', scopeId);
       if (flag) return lsSet(key, true, expectedEpoch);
-      return lsRemove(key);
+      return lsRemove(key, expectedEpoch);
     }
 
-    function persistScoresSnapshot(expectedEpoch = null, scopeId = state.activePlayerScope) {
+    function persistScoresSnapshot(expectedEpoch = null, scopeId = state.activePlayerScope, snapshot = null) {
       if (expectedEpoch !== null && !isCurrentCacheEpoch(expectedEpoch)) {
-        return { ok: false, stale: true };
+        return { ok: false, stale: true, scoresOk: false };
       }
-      if (!state.rawRecords.length || !scopeId) {
-        return { ok: false, stale: false };
+      const recs = snapshot ? snapshot.records : state.rawRecords;
+      if (!Array.isArray(recs) || !recs.length || !scopeId) {
+        return { ok: false, stale: false, scoresOk: false };
       }
-      const summary = state.ratingData && state.ratingData.newRecords
+      const ratingObj = snapshot ? snapshot.ratingData : state.ratingData;
+      const summary = ratingObj && ratingObj.newRecords
         ? {
-            total: state.ratingData.total,
-            newSum: state.ratingData.newSum,
-            oldSum: state.ratingData.oldSum,
+            total: ratingObj.total,
+            newSum: ratingObj.newSum,
+            oldSum: ratingObj.oldSum,
           }
-        : undefined;
+        : snapshot?.summary;
       const scoresKey = getScopedStorageKey('scores', scopeId);
-      const scoresOk = lsSet(
-        scoresKey,
-        {
-          records: state.rawRecords,
-          profile: state.profile,
-          timestamp: state.timestamp,
-          playlogCursor: state.playlogCursor,
-          region: state.region,
-          gameVer: state.gameVer,
-          summary,
-        },
-        expectedEpoch
-      );
+      const payload = {
+        records: recs,
+        profile: snapshot ? snapshot.profile : state.profile,
+        timestamp: snapshot ? snapshot.timestamp : state.timestamp,
+        playlogCursor: snapshot ? snapshot.playlogCursor : state.playlogCursor,
+        region: snapshot ? snapshot.region : state.region,
+        gameVer: snapshot ? snapshot.gameVer : state.gameVer,
+        summary,
+      };
+      // 先提交主成績快照；失敗時絕唔更新 boot_meta_v2 摘要，保持重開前後完全一致
+      const scoresOk = lsSet(scoresKey, payload, expectedEpoch);
+      if (!scoresOk) {
+        return { ok: false, stale: expectedEpoch !== null && !isCurrentCacheEpoch(expectedEpoch), scoresOk: false };
+      }
       const metaRes = trySaveBootMeta(
         {
           activePlayerScope: scopeId,
-          total: summary ? summary.total : (typeof state.ratingData?.total === 'number' ? state.ratingData.total : null),
-          region: state.region,
-          gameVer: state.gameVer,
+          total: summary ? summary.total : (typeof ratingObj?.total === 'number' ? ratingObj.total : null),
+          region: payload.region,
+          gameVer: payload.gameVer,
           showPageConstants: state.showPageConstants,
           loadThirdPartyCovers: state.loadThirdPartyCovers,
           dbSource: state.dbSource,
         },
         expectedEpoch
       );
-      return { ok: scoresOk && metaRes.ok, stale: false };
+      return { ok: scoresOk && metaRes.ok, stale: false, scoresOk: true };
     }
 
-    function savePlayCountsCache(expectedEpoch = null, scopeId = state.activePlayerScope) {
+    function savePlayCountsCache(expectedEpoch = null, scopeId = state.activePlayerScope, pcData = state.playCounts) {
       if (expectedEpoch !== null && !isCurrentCacheEpoch(expectedEpoch)) return false;
       if (!scopeId) return false;
       const pcKey = getScopedStorageKey('play_counts_v1', scopeId);
-      const expAt = computePlayCountsCacheExpireAt(state.playCounts, Date.now(), PC_CACHE_TTL_MS);
-      return saveCachedWithSizeGuard(pcKey, state.playCounts, PC_CACHE_TTL_MS, undefined, expectedEpoch, expAt);
+      const expAt = computePlayCountsCacheExpireAt(pcData, Date.now(), PC_CACHE_TTL_MS);
+      return saveCachedWithSizeGuard(pcKey, pcData, PC_CACHE_TTL_MS, undefined, expectedEpoch, expAt);
     }
 
-    async function clearAllLocalCache() {
-      // 同步遞增 cacheEpoch 並取消所有進行中請求與預熱，阻止清快取後背景回寫
-      bumpCacheEpoch();
+    function resetRuntimeStateAfterClear() {
+      cancelActiveExportSession();
       clearScraperCaches();
       cancelCoverPrewarm();
+      confirmedScopesInSession.clear();
       state.pcAbort = true;
       state.loading = false;
       state.dbRefreshing = false;
@@ -563,14 +713,15 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       state.pcSingleLoading = false;
       state.posterGenerating = false;
 
-      const lsOk = lsRemoveByPrefix();
-      const idbOk = await clearCoverCache();
-
       savedPrefs = null;
       cachesHydrated = false;
       legacyMigratedOnce = false;
       state.activePlayerScope = null;
       state.hasUnnamedLegacyCache = false;
+      state.identityStatus = 'pending';
+      state.identityWarning = '';
+      state.manualProfileSelected = false;
+      state.availableLocalProfiles = [];
       resetPlayerScopedState();
       state.showPageConstants = true;
       state.loadThirdPartyCovers = true;
@@ -590,11 +741,64 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       state.arcadesError = '';
       state.userCoords = null;
       state.notice = '';
-      state.error = !lsOk || !idbOk ? '清除部分本地快取失敗，請確認瀏覽器儲存權限。' : '';
       closePosterPreview();
       closeDetailModal();
       restorePageLevels();
       updateFab();
+    }
+
+    let lastHandledClearGen = 0;
+
+    function handleExternalCacheClear(gen = getCacheEpoch()) {
+      const synced = syncCacheEpochFromStorage();
+      const targetGen = Math.max(synced.epoch, typeof gen === 'number' ? gen : 0);
+      if (targetGen <= lastHandledClearGen && !synced.changed) return;
+      lastHandledClearGen = targetGen;
+      clearCoverCache({ skipIdbClear: true });
+      resetRuntimeStateAfterClear();
+      state.error = '';
+      if (modalMounted) render();
+      showToast('其他分頁已清除本地快取，已重置目前畫面');
+    }
+
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('storage', (e) => {
+        if (e && e.key === STORAGE_PREFIX + CLEAR_GEN_KEY) {
+          const st = syncCacheEpochFromStorage();
+          if (st.changed || st.epoch > lastHandledClearGen) {
+            handleExternalCacheClear(st.epoch);
+          }
+        }
+      });
+    }
+    if (syncChannel) {
+      syncChannel.onmessage = (e) => {
+        if (e?.data?.type === 'cache_cleared') {
+          const st = syncCacheEpochFromStorage();
+          const msgGen = typeof e.data.clearGen === 'number' ? e.data.clearGen : st.epoch;
+          if (st.changed || msgGen > lastHandledClearGen) {
+            handleExternalCacheClear(msgGen);
+          }
+        }
+      };
+    }
+
+    async function clearAllLocalCache() {
+      // 同步遞增並持久化跨分頁 clear_gen_v1、取消所有進行中匯出/預熱/請求，阻止清快取後任何分頁背景回寫
+      const nextGen = bumpCacheEpoch({ persist: true });
+      cancelActiveExportSession();
+      clearScraperCaches();
+      cancelCoverPrewarm();
+      const lsOk = lsRemoveByPrefix({ preserveClearGen: true });
+      if (syncChannel) {
+        try {
+          syncChannel.postMessage({ type: 'cache_cleared', clearGen: nextGen });
+        } catch {}
+      }
+      const idbOk = await clearCoverCache();
+
+      resetRuntimeStateAfterClear();
+      state.error = !lsOk || !idbOk ? '清除部分本地快取失敗，請確認瀏覽器儲存權限。' : '';
       render();
       showToast(!lsOk || !idbOk ? '⚠️ 部分本地快取未能清除' : '已清除全部本地快取與封面圖庫');
     }
@@ -735,7 +939,11 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
             state.error = '本地儲存空間不足或受瀏覽器限制，更新後的計算摘要未能寫入 localStorage。';
           }
           updateFab();
-          prewarmB50CoversIdle(state.ratingData, { allowThirdParty: state.loadThirdPartyCovers });
+          prewarmB50CoversIdle(state.ratingData, {
+            allowThirdParty: state.loadThirdPartyCovers,
+            isThirdPartyAllowed: () => Boolean(state.loadThirdPartyCovers),
+            isGlobalEpochValid: () => isCurrentCacheEpoch(opEpoch),
+          });
         }
         if (state.friendRecords.length) {
           state.friendRatingData = analyzeRating(
@@ -1225,6 +1433,10 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
 
     async function triggerB50PosterExport() {
       if (state.posterGenerating) return;
+      if (state.identityStatus === 'needs_confirm' || state.identityStatus === 'unknown' || state.identityStatus === 'mismatch') {
+        showToast('請先確認目前玩家身分');
+        return;
+      }
       const isFriendMode = state.mode === 'friend' && Boolean(state.selectedFriend);
       const d = isFriendMode ? state.friendRatingData : state.ratingData;
       if (!d || !d.newRecords) {
@@ -1232,6 +1444,8 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         return;
       }
       const opEpoch = getCacheEpoch();
+      const coverSession = makeAppCoverSession(state.loadThirdPartyCovers, opEpoch);
+      activeExportSession = coverSession;
       const activeProfile = isFriendMode
         ? { playerName: state.selectedFriend.name, officialRating: state.selectedFriend.officialRating }
         : state.profile;
@@ -1253,23 +1467,27 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
             dxrMeta: state.dxrMeta,
             getPlayCountFn: state.mode !== 'friend' ? getPlayCountEntry : null,
             allowThirdPartyCovers: state.loadThirdPartyCovers,
+            coverSession,
           },
           (done, total) => {
-            if ($btn && isCurrentCacheEpoch(opEpoch)) $btn.textContent = `載入封面 ${done}/${total}`;
+            if ($btn && isCurrentCacheEpoch(opEpoch) && coverSession.canProceed()) {
+              $btn.textContent = `載入封面 ${done}/${total}`;
+            }
           }
         );
-        if (!isCurrentCacheEpoch(opEpoch)) return;
+        if (!canvas || !isCurrentCacheEpoch(opEpoch) || !coverSession.canProceed()) return;
         const blob = await canvasToPngBlob(canvas);
-        if (!isCurrentCacheEpoch(opEpoch)) return;
+        if (!isCurrentCacheEpoch(opEpoch) || !coverSession.canProceed()) return;
         const safeName = String(activeProfile?.playerName || 'player').replace(/[^\w\u4e00-\u9fff-]+/g, '_');
         const fileName = `maimai-b50-${safeName}-${new Date().toISOString().slice(0, 10)}.png`;
         openPosterPreview(blob, `${activeProfile?.playerName || 'Player'} 的 B50 分析圖`, fileName, canvas.width, canvas.height);
       } catch (err) {
-        if (!isCurrentCacheEpoch(opEpoch)) return;
+        if (!isCurrentCacheEpoch(opEpoch) || !coverSession.canProceed()) return;
         console.error('[B50 Private] poster export error:', err);
         showToast(`圖片生成失敗：${err?.message || err}`);
       } finally {
-        if (isCurrentCacheEpoch(opEpoch)) {
+        if (activeExportSession === coverSession) activeExportSession = null;
+        if (isCurrentCacheEpoch(opEpoch) && coverSession.canProceed()) {
           state.posterGenerating = false;
           if ($btn) {
             $btn.disabled = false;
@@ -1281,6 +1499,10 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
 
     async function triggerLevelBoardExport(bucket) {
       if (state.posterGenerating) return;
+      if (state.identityStatus === 'needs_confirm' || state.identityStatus === 'unknown' || state.identityStatus === 'mismatch') {
+        showToast('請先確認目前玩家身分');
+        return;
+      }
       const isFriendMode = state.mode === 'friend' && Boolean(state.selectedFriend);
       const d = isFriendMode ? state.friendRatingData : state.ratingData;
       if (!d || !d.newRecords || !state.baseDb) {
@@ -1288,6 +1510,8 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         return;
       }
       const opEpoch = getCacheEpoch();
+      const coverSession = makeAppCoverSession(state.loadThirdPartyCovers, opEpoch);
+      activeExportSession = coverSession;
       const activeProfile = isFriendMode
         ? { playerName: state.selectedFriend.name, officialRating: state.selectedFriend.officialRating }
         : state.profile;
@@ -1308,21 +1532,24 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           state.posterTheme,
           state.activeSource,
           (done, total) => {
-            if ($btn && isCurrentCacheEpoch(opEpoch)) $btn.textContent = `載入封面 ${done}/${total}`;
+            if ($btn && isCurrentCacheEpoch(opEpoch) && coverSession.canProceed()) {
+              $btn.textContent = `載入封面 ${done}/${total}`;
+            }
           },
-          { allowThirdPartyCovers: state.loadThirdPartyCovers }
+          { allowThirdPartyCovers: state.loadThirdPartyCovers, coverSession }
         );
-        if (!isCurrentCacheEpoch(opEpoch)) return;
+        if (!canvas || !isCurrentCacheEpoch(opEpoch) || !coverSession.canProceed()) return;
         const blob = await canvasToPngBlob(canvas);
-        if (!isCurrentCacheEpoch(opEpoch)) return;
+        if (!isCurrentCacheEpoch(opEpoch) || !coverSession.canProceed()) return;
         const fileName = `maimai-lv${String(bucket).replace('+', 'plus')}-${new Date().toISOString().slice(0, 10)}.png`;
         openPosterPreview(blob, `LEVEL ${bucket} 定數完成表`, fileName, canvas.width, canvas.height);
       } catch (err) {
-        if (!isCurrentCacheEpoch(opEpoch)) return;
+        if (!isCurrentCacheEpoch(opEpoch) || !coverSession.canProceed()) return;
         console.error('[B50 Private] board export error:', err);
         showToast(`完成表生成失敗：${err?.message || err}`);
       } finally {
-        if (isCurrentCacheEpoch(opEpoch)) {
+        if (activeExportSession === coverSession) activeExportSession = null;
+        if (isCurrentCacheEpoch(opEpoch) && coverSession.canProceed()) {
           state.posterGenerating = false;
           if ($btn) {
             $btn.disabled = false;
@@ -1389,7 +1616,7 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         : { coverUrls: getCoverUrls(r, state.baseDb?.getSongProperties(r.songName, r.genre, r.chartType)) };
       const cu = getEffectiveCoverUrls(coverRec.coverUrls || {});
       const coverHtml = cu.primary
-        ? `<div class="detail-cover"><img class="cover-img" src="${esc(cu.primary)}"${cu.fallback ? ` data-fb1="${esc(cu.fallback)}"` : ''}${cu.fallback2 ? ` data-fb2="${esc(cu.fallback2)}"` : ''} alt="" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none;color:${color}">♪</span></div>`
+        ? `<div class="detail-cover"><img class="cover-img" src="${esc(cu.primary)}"${cu.fallback ? ` data-fb1="${esc(cu.fallback)}"` : ''}${cu.fallback2 ? ` data-fb2="${esc(cu.fallback2)}"` : ''} alt="" crossorigin="anonymous" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none;color:${color}">♪</span></div>`
         : `<div class="detail-cover"><span class="cover-ph" style="color:${color}">♪</span></div>`;
 
       const hasScore = typeof r.achievement === 'number' && r.achievement > 0;
@@ -1630,13 +1857,14 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
     // 方案 A：智慧更新（預設 1 頁 record/ 差量同步 + 公式 Rating 數學一致性校驗；
     // 只有在超過 50 場斷層、0 筆紀錄、Rating 唔吻合或強制全量時才抓完整難度頁）
     // -----------------------------------------------------------------------
-    async function runFullFetch({ forceFull = false } = {}) {
+    async function runFullFetch({ forceFull = false, allowPartialOverride = false } = {}) {
       if (state.loading) return;
       ensureModalMounted();
       const opEpoch = getCacheEpoch();
       state.loading = true;
       state.error = '';
       state.notice = '';
+      if (!allowPartialOverride) state.pendingPartialSync = null;
       render();
 
       try {
@@ -1679,39 +1907,55 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         applyDbMeta(activeDbInfo);
         const db = activeDbInfo.db;
 
-        // 取得玩家名與公式 Rating（若當前頁已經有，0 額外請求）
-        let profile = extractProfileFromDoc(document);
-        if (!profile.playerName || profile.officialRating === null) {
-          try {
-            const homeDoc = await fetchPage(HOME_PATH);
-            if (!isCurrentCacheEpoch(opEpoch)) return;
-            const hp = extractProfileFromDoc(homeDoc);
-            profile = {
-              playerName: profile.playerName || hp.playerName,
-              officialRating: profile.officialRating ?? hp.officialRating,
-            };
-          } catch {}
-        }
+        // 寫入前一律向 /maimai-mobile/home/ 重新核實目前伺服器登入帳號，防止舊分頁或不明身分污染舊玩家資料
+        setProgress('核實目前登入玩家身分...', 24);
+        const domProfile = extractProfileFromDoc(document, path);
+        const homeDoc = await fetchPage(HOME_PATH);
         if (!isCurrentCacheEpoch(opEpoch)) return;
+        const homeProfile = extractProfileFromDoc(homeDoc, HOME_PATH);
+        if (!homeProfile.playerName) {
+          state.identityStatus = 'unknown';
+          state.identityWarning = '未能從首頁核實目前登入玩家身分，已停止自動讀寫以避免混用帳號資料。';
+          resetPlayerScopedState();
+          state.activePlayerScope = null;
+          updateFab();
+          throw new Error('未能核實目前登入玩家身分（首頁未讀到玩家名稱），已停止自動讀寫以避免混帳。');
+        }
+        if (domProfile.playerName && homeProfile.playerName !== domProfile.playerName) {
+          state.identityStatus = 'mismatch';
+          state.identityWarning = `偵測到登入帳號已變更（舊分頁：${domProfile.playerName} → 首頁目前登入：${homeProfile.playerName}），已停止自動合併並保留舊帳號資料，請重新整理頁面後再同步。`;
+          resetPlayerScopedState();
+          state.activePlayerScope = null;
+          updateFab();
+          throw new Error(state.identityWarning);
+        }
+        const profile = {
+          playerName: homeProfile.playerName,
+          officialRating: homeProfile.officialRating ?? domProfile.officialRating,
+        };
 
         // 帳號身分切換與命名空間隔離（必須喺差量同步前完成）
         const scopeRes = resolveActivePlayerScope(profile, region);
-        const opScope = scopeRes.scopeId || `legacy_${region}`;
-        if (!state.activePlayerScope) state.activePlayerScope = opScope;
-        if (profile.playerName) state.profile.playerName = profile.playerName;
-        if (profile.officialRating !== null) state.profile.officialRating = profile.officialRating;
+        if (!scopeRes.hasIdentity || !scopeRes.scopeId) {
+          throw new Error('無法確認玩家命名空間，已停止同步以避免混帳。');
+        }
+        if (scopeRes.needsConfirm) {
+          throw new Error(state.identityWarning || '偵測到同名玩家且公式 Rating 落差極大，請先確認是否本人或建立獨立本機檔案。');
+        }
+        const opScope = scopeRes.scopeId;
+        const nextProfile = {
+          playerName: profile.playerName || state.profile.playerName,
+          officialRating: profile.officialRating !== null ? profile.officialRating : state.profile.officialRating,
+        };
 
         const oldRecordsSnapshot = state.rawRecords.slice();
-        const oldDiffCounts = [0, 0, 0, 0, 0];
-        for (const r of oldRecordsSnapshot) {
-          if (r && r.difficulty >= 0 && r.difficulty <= 4) oldDiffCounts[r.difficulty]++;
-        }
+        const existingGapFlag = Boolean(state.playlogGapDetected);
 
         // 嘗試 1 頁差量同步（僅喺同帳號已有基準成績、非強制全量、未有未解斷層時啟用）
         const canTryDelta =
           !forceFull &&
           !scopeRes.switched &&
-          !state.playlogGapDetected &&
+          !existingGapFlag &&
           oldRecordsSnapshot.length >= 20;
         let preloadedPlaylogDoc = path === PLAY_HISTORY_PATH ? document : null;
         let latestPlaylogs = [];
@@ -1724,7 +1968,7 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
             if (!isCurrentCacheEpoch(opEpoch)) return;
             preloadedPlaylogDoc = plDoc;
             latestPlaylogs = parsePlaylogRowsFromDoc(plDoc, detectedVer);
-            // 克隆 playCounts，避免驗證失敗或中斷時污染原本狀態
+            // 克隆 playCounts，避免驗證失敗或寫入失敗時污染原本狀態
             const pcClone = {
               byKey: { ...(state.playCounts.byKey || {}) },
               byIdx: { ...(state.playCounts.byIdx || {}) },
@@ -1746,39 +1990,61 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
             );
             const check = verifyDeltaConsistency({
               ratingData: candidateData,
-              officialRating: state.profile.officialRating,
-              hasPlaylogGap: merged.hasPlaylogGap || state.playlogGapDetected,
+              officialRating: nextProfile.officialRating,
+              hasPlaylogGap: merged.hasPlaylogGap || existingGapFlag,
               isFallbackVer: activeDbInfo.isFallbackVer,
               playlogCount: latestPlaylogs.length,
             });
 
             if (check.ok) {
               if (!isCurrentCacheEpoch(opEpoch) || state.activePlayerScope !== opScope) return;
-              state.mode = 'self';
-              state.rawRecords = merged.records;
-              state.playlogCursor = merged.nextCursor;
-              state.timestamp = Date.now();
-              state.ratingData = candidateData;
+              const nextTs = Date.now();
               if (merged.newPlayCountEvents > 0) {
-                const now = Date.now();
                 for (const [k, tuple] of Object.entries(pcClone.byKey)) {
                   const prev = state.playCounts.byKey[k];
                   if (!prev || prev[0] !== tuple[0] || prev[1] !== tuple[1]) {
-                    pcClone.keyTs[k] = now;
+                    pcClone.keyTs[k] = nextTs;
                   }
                 }
+              }
+              // 先提交主成績快照；失敗時絕唔更新記憶體摘要、boot_meta_v2 或游標
+              const scoreSave = persistScoresSnapshot(opEpoch, opScope, {
+                records: merged.records,
+                profile: nextProfile,
+                timestamp: nextTs,
+                playlogCursor: merged.nextCursor,
+                region,
+                gameVer: detectedVer,
+                ratingData: candidateData,
+              });
+              if (!isCurrentCacheEpoch(opEpoch)) return;
+              if (!scoreSave.ok) {
+                state.error = '差量同步已完成，但寫入 localStorage 失敗（可能空間已滿或受私密模式限制），已保留原有快取與摘要。';
+                showToast('⚠️ localStorage 寫入失敗');
+                return;
+              }
+              const pcSaveOk = merged.newPlayCountEvents > 0 ? savePlayCountsCache(opEpoch, opScope, pcClone) : true;
+              state.mode = 'self';
+              state.profile = nextProfile;
+              state.rawRecords = merged.records;
+              state.playlogCursor = merged.nextCursor;
+              state.timestamp = nextTs;
+              state.ratingData = candidateData;
+              if (merged.newPlayCountEvents > 0 && pcSaveOk) {
                 state.playCounts = pcClone;
               }
-              const pcSaveOk = merged.newPlayCountEvents > 0 ? savePlayCountsCache(opEpoch, opScope) : true;
-              const scoreSave = persistScoresSnapshot(opEpoch, opScope);
               if (state.showPageConstants) {
                 replacePageLevelsWithConstants(db, detectedVer);
               }
               updateFab();
-              prewarmB50CoversIdle(state.ratingData, { allowThirdParty: state.loadThirdPartyCovers });
-              if (!scoreSave.ok || !pcSaveOk) {
-                state.error = '⚠️ 差量同步已完成，但寫入 localStorage 失敗（可能空間已滿或受私密模式限制），資料僅暫存於目前頁面。';
-                showToast('⚠️ localStorage 寫入失敗');
+              prewarmB50CoversIdle(state.ratingData, {
+                allowThirdParty: state.loadThirdPartyCovers,
+                isThirdPartyAllowed: () => Boolean(state.loadThirdPartyCovers),
+                isGlobalEpochValid: () => isCurrentCacheEpoch(opEpoch),
+              });
+              if (!pcSaveOk) {
+                state.error = '成績已同步，但遊玩次數寫入 localStorage 失敗（可能空間已滿或受私密模式限制）。';
+                showToast('⚠️ 遊玩次數寫入失敗');
                 return;
               }
               const detailMsg = merged.changed
@@ -1857,67 +2123,77 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           throw new Error('擷取唔到任何成績，請確認你已經登入 maimai DX NET 並且帳號有遊玩紀錄。');
         }
 
-        // 防止部分頁面解析失敗或異常回傳空清單時以殘缺資料覆蓋完整舊成績
-        const newDiffCounts = [0, 0, 0, 0, 0];
-        for (const r of all) {
-          if (r && r.difficulty >= 0 && r.difficulty <= 4) newDiffCounts[r.difficulty]++;
-        }
-        if (oldRecordsSnapshot.length > 0) {
-          for (let d = 0; d < 5; d++) {
-            if (oldDiffCounts[d] > 0 && newDiffCounts[d] === 0) {
-              throw new Error(
-                `全量同步保護：${DIFF_TEXT[d]} 舊快取有 ${oldDiffCounts[d]} 筆，但本次解析出 0 筆，已保留完整舊成績。`
-              );
-            }
-          }
-          if ((recentPlayFetchFailed || ratingTargetFailed) && all.length < oldRecordsSnapshot.length) {
-            throw new Error(
-              `全量同步保護：部分輔助頁面讀取失敗，且本次僅取得 ${all.length} 筆（少於舊快取 ${oldRecordsSnapshot.length} 筆），已保留完整舊成績。`
-            );
-          }
+        setProgress('校驗完整性並計算 B50...', 96);
+        const candidateRatingData = analyzeRating(db, all, region, detectedVer, state.overridesText);
+
+        // 防止有效頁面結構但回傳殘缺內容（例如 MASTER 35 → 1）覆蓋完整舊快照
+        const syncCheck = validateFullSyncSnapshot({
+          oldRecords: oldRecordsSnapshot,
+          newRecords: all,
+          officialRating: nextProfile.officialRating,
+          newRatingTotal: candidateRatingData.total,
+          recentPlayFetchFailed,
+          ratingTargetFailed,
+        });
+        if (!syncCheck.ok && !allowPartialOverride) {
+          state.pendingPartialSync = syncCheck;
+          throw new Error(syncCheck.reason);
         }
 
         if (!isCurrentCacheEpoch(opEpoch) || state.activePlayerScope !== opScope) return;
 
-        // 若全量重抓後有遊玩紀錄游標，更新游標並解除斷層標記供下次 1 頁差量同步使用
-        if (latestPlaylogs.length) {
-          const curRes = mergePlaylogsIntoState({
-            existingRecords: all,
-            existingTimestamp: Date.now(),
-            playlogs: latestPlaylogs,
-            lastCursor: null,
-            playCounts: null,
-          });
-          state.playlogCursor = curRes.nextCursor;
-          persistPlaylogGapFlag(false, opEpoch, opScope);
-        } else {
-          // 最近遊玩頁解析出 0 筆時不寫入假游標，確保下次仍會完整檢查
-          state.playlogCursor = null;
-          persistPlaylogGapFlag(false, opEpoch, opScope);
-        }
+        // 構造候選游標與時間戳；先提交主成績快照，成功後先更新衍生狀態／boot_meta_v2 及解除斷層標記
+        const nextTs = Date.now();
+        const nextCursor = latestPlaylogs.length
+          ? mergePlaylogsIntoState({
+              existingRecords: all,
+              existingTimestamp: nextTs,
+              playlogs: latestPlaylogs,
+              lastCursor: null,
+              playCounts: null,
+            }).nextCursor
+          : null;
 
-        setProgress('計算 B50...', 98);
-        state.mode = 'self';
-        state.rawRecords = all;
-        state.timestamp = Date.now();
-        state.ratingData = analyzeRating(db, all, region, detectedVer, state.overridesText);
-        if (state.showPageConstants) {
-          replacePageLevelsWithConstants(db, detectedVer);
-        }
-        const scoreSave = persistScoresSnapshot(opEpoch, opScope);
-        updateFab();
-        prewarmB50CoversIdle(state.ratingData, { allowThirdParty: state.loadThirdPartyCovers });
-
+        setProgress('儲存本地快照...', 98);
+        const scoreSave = persistScoresSnapshot(opEpoch, opScope, {
+          records: all,
+          profile: nextProfile,
+          timestamp: nextTs,
+          playlogCursor: nextCursor,
+          region,
+          gameVer: detectedVer,
+          ratingData: candidateRatingData,
+        });
+        if (!isCurrentCacheEpoch(opEpoch)) return;
         if (!scoreSave.ok) {
-          state.error = `⚠️ 已擷取 ${all.length} 張譜面成績，但寫入 localStorage 失敗（可能空間已滿或受私密模式限制），資料僅暫存於目前頁面。`;
+          state.error = `已擷取 ${all.length} 張譜面成績，但寫入 localStorage 失敗（可能空間已滿或受私密模式限制），已保留原有快取、摘要與補掃狀態。`;
           showToast('⚠️ localStorage 寫入失敗');
           return;
         }
+
+        state.pendingPartialSync = null;
+        state.mode = 'self';
+        state.profile = nextProfile;
+        state.rawRecords = all;
+        state.playlogCursor = nextCursor;
+        state.timestamp = nextTs;
+        state.ratingData = candidateRatingData;
+        persistPlaylogGapFlag(false, opEpoch, opScope);
+        if (state.showPageConstants) {
+          replacePageLevelsWithConstants(db, detectedVer);
+        }
+        updateFab();
+        prewarmB50CoversIdle(state.ratingData, {
+          allowThirdParty: state.loadThirdPartyCovers,
+          isThirdPartyAllowed: () => Boolean(state.loadThirdPartyCovers),
+          isGlobalEpochValid: () => isCurrentCacheEpoch(opEpoch),
+        });
+
         const warns = [];
         if (recentPlayFetchFailed) warns.push('最近遊玩頁讀取失敗');
         else if (!latestPlaylogs.length) warns.push('最近遊玩頁解析出 0 筆（暫停差量游標）');
         if (ratingTargetFailed) warns.push('Rating 對象曲補漏失敗');
-        if (!scopeRes.hasIdentity) warns.push('未能識別玩家名稱');
+        if (allowPartialOverride) warns.push('已依你確認覆蓋較少結果');
         state.notice = warns.length
           ? `已完整同步 ${all.length} 張譜面成績（備註：${warns.join('、')}）。`
           : `已完整同步 ${all.length} 張譜面成績，下次按更新將自動採用 1 頁高速差量模式。`;
@@ -1957,25 +2233,26 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         return;
       }
 
-      const domProfile = extractProfileFromDoc(document);
+      const domProfile = extractProfileFromDoc(document, path);
       const scopeRes = hydrateScoresCache(domProfile);
-      // 頁面 DOM 無玩家身分時，拒絕任何被動寫入，避免切換帳號後污染另一位玩家快取
-      if (!scopeRes.hasIdentity || !scopeRes.scopeId) {
+      // 頁面 DOM 無玩家身分或需同名確認時，拒絕任何被動寫入，避免切換帳號後污染另一位玩家快取
+      if (!scopeRes.hasIdentity || !scopeRes.scopeId || scopeRes.needsConfirm) {
         return;
       }
       const opScope = scopeRes.scopeId;
 
-      // 2. 順手更新公式 Rating 與玩家名
+      // 2. 構造候選個人資料（寫入成功前不提前污染 state.profile）
+      const nextProfile = { ...state.profile };
       let profileChanged = false;
-      if (domProfile.playerName && domProfile.playerName !== state.profile.playerName) {
-        state.profile.playerName = domProfile.playerName;
+      if (domProfile.playerName && domProfile.playerName !== nextProfile.playerName) {
+        nextProfile.playerName = domProfile.playerName;
         profileChanged = true;
       }
       if (
         typeof domProfile.officialRating === 'number' &&
-        domProfile.officialRating !== state.profile.officialRating
+        domProfile.officialRating !== nextProfile.officialRating
       ) {
-        state.profile.officialRating = domProfile.officialRating;
+        nextProfile.officialRating = domProfile.officialRating;
         profileChanged = true;
       }
 
@@ -1997,55 +2274,71 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           });
 
           if (merged.hasPlaylogGap) {
-            // 偵測到斷層：絕唔提前推進 playlogCursor 或 fallback timestamp，並持久化斷層旗標
+            // 偵測到斷層：絕唔提前推進 playlogCursor / timestamp，並暫停遊玩次數累加（避免重開同頁重複計數）
             persistPlaylogGapFlag(true, opEpoch, opScope);
             if (merged.changed || profileChanged) {
-              state.rawRecords = merged.records;
-              if (merged.newPlayCountEvents > 0) {
-                const now = Date.now();
-                for (const [k, tuple] of Object.entries(pcClone.byKey)) {
-                  const prev = state.playCounts.byKey[k];
-                  if (!prev || prev[0] !== tuple[0] || prev[1] !== tuple[1]) pcClone.keyTs[k] = now;
-                }
-                state.playCounts = pcClone;
-              }
-              const pcOk = merged.newPlayCountEvents > 0 ? savePlayCountsCache(opEpoch, opScope) : true;
-              const scoreSave = persistScoresSnapshot(opEpoch, opScope);
-              if (!scoreSave.ok || !pcOk) {
+              const scoreSave = persistScoresSnapshot(opEpoch, opScope, {
+                records: merged.records,
+                profile: nextProfile,
+                timestamp: state.timestamp,
+                playlogCursor: state.playlogCursor,
+                region: state.region,
+                gameVer: state.gameVer,
+                ratingData: state.ratingData,
+              });
+              if (!scoreSave.ok) {
                 showToast('⚠️ 偵測到斷層且 localStorage 寫入失敗，請按全量重抓');
                 return;
               }
+              state.rawRecords = merged.records;
+              state.profile = nextProfile;
             }
-            showToast('⚠️ 偵測到超過 50 場未同步斷層，未推進游標，請按「全量重抓」');
+            showToast('⚠️ 偵測到超過 50 場未同步斷層，已暫停計數與推進游標，請按「全量重抓」');
             return;
           }
 
           if (merged.changed || profileChanged) {
-            state.rawRecords = merged.records;
-            state.playlogCursor = merged.nextCursor;
-            if (merged.changed) state.timestamp = Date.now();
+            const nextTs = merged.changed ? Date.now() : state.timestamp;
+            const nextRatingData =
+              state.baseDb
+                ? analyzeRating(
+                    state.baseDb,
+                    merged.records,
+                    state.region,
+                    state.gameVer,
+                    state.overridesText
+                  )
+                : state.ratingData;
             if (merged.newPlayCountEvents > 0) {
               const now = Date.now();
               for (const [k, tuple] of Object.entries(pcClone.byKey)) {
                 const prev = state.playCounts.byKey[k];
                 if (!prev || prev[0] !== tuple[0] || prev[1] !== tuple[1]) pcClone.keyTs[k] = now;
               }
-              state.playCounts = pcClone;
             }
-            const pcOk = merged.newPlayCountEvents > 0 ? savePlayCountsCache(opEpoch, opScope) : true;
-            if (state.baseDb) {
-              state.ratingData = analyzeRating(
-                state.baseDb,
-                state.rawRecords,
-                state.region,
-                state.gameVer,
-                state.overridesText
-              );
-              updateFab();
+            const scoreSave = persistScoresSnapshot(opEpoch, opScope, {
+              records: merged.records,
+              profile: nextProfile,
+              timestamp: nextTs,
+              playlogCursor: merged.nextCursor,
+              region: state.region,
+              gameVer: state.gameVer,
+              ratingData: nextRatingData,
+            });
+            if (!scoreSave.ok) {
+              showToast('⚠️ 自動同步寫入 localStorage 失敗（已保留舊快取）');
+              return;
             }
-            const scoreSave = persistScoresSnapshot(opEpoch, opScope);
-            if (!scoreSave.ok || !pcOk) {
-              showToast('⚠️ 自動同步寫入 localStorage 失敗（僅暫存於本頁）');
+            const pcOk = merged.newPlayCountEvents > 0 ? savePlayCountsCache(opEpoch, opScope, pcClone) : true;
+            state.rawRecords = merged.records;
+            state.profile = nextProfile;
+            state.playlogCursor = merged.nextCursor;
+            state.timestamp = nextTs;
+            state.ratingData = nextRatingData;
+            if (merged.newPlayCountEvents > 0 && pcOk) state.playCounts = pcClone;
+            if (state.baseDb) updateFab();
+            if (!pcOk) {
+              showToast('⚠️ 成績已同步，但遊玩次數寫入 localStorage 失敗');
               return;
             }
             if (merged.updatedScoreCount > 0 || merged.newSongCount > 0) {
@@ -2079,11 +2372,21 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           if (pageRecs.length) {
             const merged = mergeScorePageIntoRecords(state.rawRecords, pageRecs);
             if (merged.changedCount > 0) {
-              state.rawRecords = merged.records;
-              const scoreSave = persistScoresSnapshot(opEpoch, opScope);
+              const scoreSave = persistScoresSnapshot(opEpoch, opScope, {
+                records: merged.records,
+                profile: nextProfile,
+                timestamp: state.timestamp,
+                playlogCursor: state.playlogCursor,
+                region: state.region,
+                gameVer: state.gameVer,
+                ratingData: state.ratingData,
+              });
               if (!scoreSave.ok) {
                 showToast('⚠️ 成績補齊寫入 localStorage 失敗');
+                return;
               }
+              state.rawRecords = merged.records;
+              state.profile = nextProfile;
             }
           }
         }
@@ -2092,8 +2395,17 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
 
       // 6. 在 ratingTargetMusic 或首頁若有個人資料變動，更新本地快照
       if (profileChanged && state.rawRecords.length > 0) {
-        const scoreSave = persistScoresSnapshot(opEpoch, opScope);
+        const scoreSave = persistScoresSnapshot(opEpoch, opScope, {
+          records: state.rawRecords,
+          profile: nextProfile,
+          timestamp: state.timestamp,
+          playlogCursor: state.playlogCursor,
+          region: state.region,
+          gameVer: state.gameVer,
+          ratingData: state.ratingData,
+        });
         if (!scoreSave.ok) showToast('⚠️ 玩家資料寫入 localStorage 失敗');
+        else state.profile = nextProfile;
       }
       if (path === RATING_TARGET_PATH && state.rawRecords.length > 0) {
         // ratingTargetMusic 頁只讀現有 DOM 做無請求檢查
@@ -2102,8 +2414,16 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           if (!rtRecs.length) return;
           const merged = mergeScorePageIntoRecords(state.rawRecords, rtRecs);
           if (merged.changedCount > 0) {
-            state.rawRecords = merged.records;
-            persistScoresSnapshot(opEpoch, opScope);
+            const scoreSave = persistScoresSnapshot(opEpoch, opScope, {
+              records: merged.records,
+              profile: state.profile,
+              timestamp: state.timestamp,
+              playlogCursor: state.playlogCursor,
+              region: state.region,
+              gameVer: state.gameVer,
+              ratingData: state.ratingData,
+            });
+            if (scoreSave.ok) state.rawRecords = merged.records;
           }
         }).catch(() => {});
       }
@@ -2138,7 +2458,7 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       }
       const fb1 = cu.fallback ? ` data-fb1="${esc(cu.fallback)}"` : '';
       const fb2 = cu.fallback2 ? ` data-fb2="${esc(cu.fallback2)}"` : '';
-      return `<div class="${wrapClass}"><img class="cover-img" src="${esc(cu.primary)}"${fb1}${fb2} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none">♪</span></div>`;
+      return `<div class="${wrapClass}"><img class="cover-img" src="${esc(cu.primary)}"${fb1}${fb2} alt="" loading="lazy" decoding="async" crossorigin="anonymous" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none">♪</span></div>`;
     }
 
     function renderCard(r, displayIdx, showOutDim = false) {
@@ -2522,10 +2842,16 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         const ok = savePrefs({ loadThirdPartyCovers: state.loadThirdPartyCovers });
         if (!state.loadThirdPartyCovers) {
           cancelCoverPrewarm();
+          abortActiveThirdPartyCoverRequests();
           if (ok) showToast('已停用第三方封面載入與背景預載');
         } else {
           if (state.ratingData && state.ratingData.newRecords) {
-            prewarmB50CoversIdle(state.ratingData, { allowThirdParty: true });
+            const opEpoch = getCacheEpoch();
+            prewarmB50CoversIdle(state.ratingData, {
+              allowThirdParty: true,
+              isThirdPartyAllowed: () => Boolean(state.loadThirdPartyCovers),
+              isGlobalEpochValid: () => isCurrentCacheEpoch(opEpoch),
+            });
           }
           if (ok) showToast('已啟用第三方封面載入');
         }
@@ -2782,7 +3108,7 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
                         const rCls = getBoardRankClass(it);
                         const cu = getEffectiveCoverUrls(it.coverUrls || {});
                         const imgHtml = cu.primary
-                          ? `<img class="cover-img" src="${esc(cu.primary)}"${cu.fallback ? ` data-fb1="${esc(cu.fallback)}"` : ''}${cu.fallback2 ? ` data-fb2="${esc(cu.fallback2)}"` : ''} alt="" loading="lazy" decoding="async" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none">♪</span>`
+                          ? `<img class="cover-img" src="${esc(cu.primary)}"${cu.fallback ? ` data-fb1="${esc(cu.fallback)}"` : ''}${cu.fallback2 ? ` data-fb2="${esc(cu.fallback2)}"` : ''} alt="" loading="lazy" decoding="async" crossorigin="anonymous" referrerpolicy="no-referrer" /><span class="cover-ph" style="display:none">♪</span>`
                           : `<span class="cover-ph">♪</span>`;
                         const ctShort = it.chartType === ChartType.DX ? 'DX' : 'STD';
                         const fTag = it.fcap || (it.sync && ['FS', 'FS+', 'FSD', 'FSD+'].includes(it.sync) ? it.sync : '');
@@ -3489,20 +3815,34 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           const totalPages = Math.max(1, Math.ceil(total / pageSize));
           const page = Math.min(Math.max(1, state.tablePage || 1), totalPages);
           state.tablePage = page;
-          const start = state.tableShowAll ? 0 : (page - 1) * pageSize;
-          const end = state.tableShowAll ? total : Math.min(total, start + pageSize);
+          const hasExtendedRange =
+            !state.tableShowAll && state.tableRangeStart !== null && state.tableRangeEnd !== null;
+          const start = state.tableShowAll
+            ? 0
+            : hasExtendedRange
+              ? Math.min(Math.max(0, state.tableRangeStart), Math.max(0, total - 1))
+              : (page - 1) * pageSize;
+          const end = state.tableShowAll
+            ? total
+            : hasExtendedRange
+              ? Math.min(total, Math.max(start + pageSize, state.tableRangeEnd))
+              : Math.min(total, start + pageSize);
           const visible = list.slice(start, end);
           out.push(renderTable(visible, false, start));
-          if (total > pageSize) {
+          if (total > pageSize || hasExtendedRange) {
             out.push(`<div class="pager-bar" id="tbl-pager">
               <span class="meta">顯示第 <b>${start + 1}–${end}</b> / 共 <b>${total}</b> 張</span>
               ${state.tableShowAll
                 ? `<button type="button" class="btn" id="btn-tbl-collapse">回到分頁（每頁 ${pageSize}）</button>`
-                : `<button type="button" class="btn" id="btn-tbl-prev" ${page <= 1 ? 'disabled' : ''}>‹ 上一頁</button>
-                   <span class="meta">第 <b>${page}</b> / ${totalPages} 頁</span>
-                   <button type="button" class="btn" id="btn-tbl-next" ${page >= totalPages ? 'disabled' : ''}>下一頁 ›</button>
-                   <button type="button" class="btn" id="btn-tbl-more">載入更多 (+100)</button>
-                   <button type="button" class="btn" id="btn-tbl-all">顯示全部 (${total})</button>`}
+                : hasExtendedRange
+                  ? `${end < total ? `<button type="button" class="btn" id="btn-tbl-more" data-start="${start}" data-end="${end}" data-total="${total}">載入更多 (+100)</button>` : ''}
+                     ${end < total ? `<button type="button" class="btn" id="btn-tbl-all">顯示全部 (${total})</button>` : ''}
+                     <button type="button" class="btn" id="btn-tbl-collapse">回到分頁（每頁 ${pageSize}）</button>`
+                  : `<button type="button" class="btn" id="btn-tbl-prev" ${page <= 1 ? 'disabled' : ''}>‹ 上一頁</button>
+                     <span class="meta">第 <b>${page}</b> / ${totalPages} 頁</span>
+                     <button type="button" class="btn" id="btn-tbl-next" ${page >= totalPages ? 'disabled' : ''}>下一頁 ›</button>
+                     ${end < total ? `<button type="button" class="btn" id="btn-tbl-more" data-start="${start}" data-end="${end}" data-total="${total}">載入更多 (+100)</button>` : ''}
+                     <button type="button" class="btn" id="btn-tbl-all">顯示全部 (${total})</button>`}
             </div>`);
           }
         }
@@ -3636,6 +3976,8 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       const $tblPrev = shadow.getElementById('btn-tbl-prev');
       if ($tblPrev) {
         $tblPrev.onclick = () => {
+          state.tableRangeStart = null;
+          state.tableRangeEnd = null;
           state.tablePage = Math.max(1, (state.tablePage || 1) - 1);
           renderResults();
         };
@@ -3643,6 +3985,8 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       const $tblNext = shadow.getElementById('btn-tbl-next');
       if ($tblNext) {
         $tblNext.onclick = () => {
+          state.tableRangeStart = null;
+          state.tableRangeEnd = null;
           state.tablePage = (state.tablePage || 1) + 1;
           renderResults();
         };
@@ -3650,14 +3994,23 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       const $tblMore = shadow.getElementById('btn-tbl-more');
       if ($tblMore) {
         $tblMore.onclick = () => {
-          state.tablePageSize = (state.tablePageSize || 100) + 100;
-          state.tablePage = 1;
+          const prevScrollTop = $body ? $body.scrollTop : 0;
+          const curStart = parseInt($tblMore.dataset?.start || '0', 10);
+          const curEnd = parseInt($tblMore.dataset?.end || String(state.tablePageSize || 100), 10);
+          const totalRows = parseInt($tblMore.dataset?.total || '0', 10);
+          state.tableRangeStart = Number.isNaN(curStart) ? 0 : Math.max(0, curStart);
+          const nextEnd = (Number.isNaN(curEnd) ? 100 : curEnd) + 100;
+          state.tableRangeEnd = totalRows > 0 ? Math.min(totalRows, nextEnd) : nextEnd;
+          state.tableShowAll = false;
           renderResults();
+          if ($body && prevScrollTop) $body.scrollTop = prevScrollTop;
         };
       }
       const $tblAll = shadow.getElementById('btn-tbl-all');
       if ($tblAll) {
         $tblAll.onclick = () => {
+          state.tableRangeStart = null;
+          state.tableRangeEnd = null;
           state.tableShowAll = true;
           renderResults();
         };
@@ -3666,6 +4019,8 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       if ($tblCollapse) {
         $tblCollapse.onclick = () => {
           state.tableShowAll = false;
+          state.tableRangeStart = null;
+          state.tableRangeEnd = null;
           state.tablePageSize = 100;
           state.tablePage = 1;
           renderResults();
@@ -3725,11 +4080,23 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       if (state.error) {
         parts.push(`<div class="alert alert-err">⚠️ ${esc(state.error)}</div>`);
       }
+      if (state.pendingPartialSync && !isFriendMode && !state.loading) {
+        parts.push(`<div class="alert alert-warn" style="display:flex;flex-direction:column;gap:8px">
+          <div><b>已攔截疑似殘缺同步，原有完整快照已保留：</b>${(state.pendingPartialSync.details || []).map((d) => esc(d)).join('；')}</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button type="button" class="btn btn-primary" id="btn-retry-full-sync">↻ 重試全量同步</button>
+            <button type="button" class="btn btn-danger" id="btn-override-partial-sync">⚠️ 確認為刪曲／換版，仍覆蓋</button>
+          </div>
+        </div>`);
+      }
+      if (state.identityWarning && !isFriendMode && !state.loading && (state.identityStatus === 'unknown' || state.identityStatus === 'needs_confirm' || state.identityStatus === 'mismatch' || state.identityStatus === 'manual')) {
+        parts.push(`<div class="alert alert-warn">ℹ️ ${esc(state.identityWarning)}</div>`);
+      }
       if (state.playlogGapDetected && !isFriendMode && !state.loading) {
-        parts.push(`<div class="alert alert-warn">⚠️ 偵測到最近遊玩紀錄可能超過 50 場斷層，已暫停推進同步游標。請按右上角 ⚙️ →「全量重抓」補齊完整成績。</div>`);
+        parts.push(`<div class="alert alert-warn">⚠️ 偵測到最近遊玩紀錄可能超過 50 場斷層，已暫停推進同步游標與遊玩次數累加。請按右上角 ⚙️ →「全量重抓」補齊完整成績。</div>`);
       }
       if (state.hasUnnamedLegacyCache && !isFriendMode && !state.loading) {
-        parts.push(`<div class="alert alert-warn">ℹ️ 偵測到舊版未標記玩家名稱嘅快取；為免不同帳號資料混合，請按「全量重抓」建立此帳號嘅獨立快取。</div>`);
+        parts.push(`<div class="alert alert-warn">ℹ️ 偵測到舊版未標記玩家名稱嘅快取；為免不同帳號資料混合，請按「全量重抓」建立此帳號嘅獨立快取，或於確認檔案時手動檢視。</div>`);
       }
       if (state.notice && !state.loading) {
         parts.push(`<div class="alert alert-ok">✅ ${esc(state.notice)}</div>`);
@@ -3749,14 +4116,58 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         </div>`);
       }
 
-      const hasValidData = Boolean(d && d.newRecords);
+      const needsIdentityGate =
+        !isFriendMode &&
+        (state.identityStatus === 'unknown' ||
+          state.identityStatus === 'needs_confirm' ||
+          state.identityStatus === 'mismatch');
+      const hasValidData = Boolean(d && d.newRecords) && !needsIdentityGate;
       if (!hasValidData && state.tab !== 'friends' && state.tab !== 'arcades') {
         if (isFriendMode && state.loading) {
           $body.innerHTML = parts.join('');
           bindFriendBanner();
           return;
         }
-        if (!isFriendMode && state.rawRecords.length > 0 && !state.error) {
+        const profilesHtml =
+          state.availableLocalProfiles && state.availableLocalProfiles.length > 0
+            ? `<div style="margin-top:12px;text-align:left;max-width:520px;margin-left:auto;margin-right:auto;background:rgba(15,23,42,0.55);border:1px solid rgba(148,163,184,0.22);border-radius:10px;padding:10px 12px">
+                <div class="meta" style="margin-bottom:6px;font-weight:700;color:#cbd5e1">本機已保留嘅玩家資料檔（點擊手動切換／查看）：</div>
+                <div style="display:flex;flex-direction:column;gap:6px">
+                  ${state.availableLocalProfiles
+                    .map(
+                      (p) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+                        <span class="meta"><b style="color:#f1f5f9">${esc(p.playerName || (p.isLegacy ? '舊版未命名快取' : p.scopeId))}</b> · ${esc(String(p.region || '').toUpperCase())} · ${p.recordCount} 張${p.total !== null ? ` · ${p.total} R` : ''}${p.isManualSlot ? ' · 獨立檔案' : ''}</span>
+                        <button type="button" class="btn btn-select-local-profile" data-scope-id="${esc(p.scopeId)}">查看此檔案</button>
+                      </div>`
+                    )
+                    .join('')}
+                </div>
+              </div>`
+            : '';
+        if (needsIdentityGate) {
+          const confirmBtn =
+            state.identityStatus === 'needs_confirm' && state.activePlayerScope
+              ? `<button type="button" class="btn btn-primary" id="btn-confirm-identity">✓ 確認係本人並載入</button>
+                 <button type="button" class="btn" id="btn-new-local-profile">＋ 建立獨立本機檔案</button>`
+              : `<button type="button" class="btn btn-primary" id="btn-fetch-hero" ${state.loading ? 'disabled' : ''}>${state.loading ? '核實中...' : '🔍 核實目前登入並擷取'}</button>`;
+          parts.push(`<div class="empty">
+            <h3>${state.identityStatus === 'needs_confirm' ? '需要確認同名玩家檔案' : state.identityStatus === 'mismatch' ? '偵測到登入帳號已變更' : '暫未確認目前登入玩家身分'}</h3>
+            <p>${esc(state.identityWarning || '為免不同帳號資料混合，請先核實或手動選擇本機玩家檔案。舊資料已安全保留。')}</p>
+            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+              ${confirmBtn}
+              <button type="button" class="btn" id="btn-go-friends" ${state.loading ? 'disabled' : ''}>👥 睇好友 B50</button>
+              <button type="button" class="btn" id="btn-go-arcades">📍 附近機舖</button>
+              <button type="button" class="btn btn-clear-inline" id="btn-clear-cache-empty">🗑 清除本地快取</button>
+            </div>
+            ${profilesHtml}
+            <div style="margin-top:12px">
+              <label class="toggle-label" title="停用後不會向 otoge-db / reiwa / DXRating 請求或預載封面圖片">
+                <input type="checkbox" id="chk-third-party-covers-empty" ${state.loadThirdPartyCovers ? 'checked' : ''} />
+                <span>允許載入第三方封面圖（停用可減少外部請求）</span>
+              </label>
+            </div>
+          </div>`);
+        } else if (!isFriendMode && state.rawRecords.length > 0 && !state.error) {
           parts.push(`<div class="empty">
             <h3>正在讀取本地快取並計算 B50...</h3>
             <p>已搵到本地儲存嘅 ${state.rawRecords.length} 張譜面成績，正套用高速定數表重算。</p>
@@ -3782,6 +4193,7 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
                 🗑 清除本地快取
               </button>
             </div>
+            ${profilesHtml}
             <div style="margin-top:12px">
               <label class="toggle-label" title="停用後不會向 otoge-db / reiwa / DXRating 請求或預載封面圖片">
                 <input type="checkbox" id="chk-third-party-covers-empty" ${state.loadThirdPartyCovers ? 'checked' : ''} />
@@ -3792,6 +4204,19 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
         }
         $body.innerHTML = parts.join('');
         bindFriendBanner();
+        const retryFullBtn = shadow.getElementById('btn-retry-full-sync');
+        if (retryFullBtn) retryFullBtn.onclick = () => runFullFetch({ forceFull: true });
+        const ovPartialBtn = shadow.getElementById('btn-override-partial-sync');
+        if (ovPartialBtn) {
+          ovPartialBtn.onclick = () => runFullFetch({ forceFull: true, allowPartialOverride: true });
+        }
+        const confirmIdBtn = shadow.getElementById('btn-confirm-identity');
+        if (confirmIdBtn) confirmIdBtn.onclick = () => confirmCurrentIdentityAndLoad(state.activePlayerScope);
+        const newSlotBtn = shadow.getElementById('btn-new-local-profile');
+        if (newSlotBtn) newSlotBtn.onclick = createNewLocalProfileSlot;
+        $body.querySelectorAll('.btn-select-local-profile').forEach((btn) => {
+          btn.onclick = () => selectManualLocalProfile(btn.dataset.scopeId);
+        });
         const clearEmptyBtn = shadow.getElementById('btn-clear-cache-empty');
         if (clearEmptyBtn) clearEmptyBtn.onclick = clearAllLocalCache;
         const coverEmptyChk = shadow.getElementById('chk-third-party-covers-empty');
@@ -3799,7 +4224,10 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           coverEmptyChk.onchange = (e) => {
             state.loadThirdPartyCovers = e.target.checked;
             savePrefs({ loadThirdPartyCovers: state.loadThirdPartyCovers });
-            if (!state.loadThirdPartyCovers) cancelCoverPrewarm();
+            if (!state.loadThirdPartyCovers) {
+              cancelCoverPrewarm();
+              abortActiveThirdPartyCoverRequests();
+            }
             renderDbBar();
           };
         }
@@ -3966,6 +4394,12 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       $body.innerHTML = parts.join('');
       state.navAnim = '';
       bindFriendBanner();
+      const retryFullBtn2 = shadow.getElementById('btn-retry-full-sync');
+      if (retryFullBtn2) retryFullBtn2.onclick = () => runFullFetch({ forceFull: true });
+      const ovPartialBtn2 = shadow.getElementById('btn-override-partial-sync');
+      if (ovPartialBtn2) {
+        ovPartialBtn2.onclick = () => runFullFetch({ forceFull: true, allowPartialOverride: true });
+      }
       renderResults();
 
       const $navBack = shadow.getElementById('btn-nav-back');
@@ -3983,6 +4417,8 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           state.tab = btn.dataset.tab;
           state.tablePage = 1;
           state.tableShowAll = false;
+          state.tableRangeStart = null;
+          state.tableRangeEnd = null;
           state.navScreen = 'page';
           state.navAnim = 'page-in';
           if ($body.scrollTop) $body.scrollTop = 0;
@@ -4013,6 +4449,8 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           state.search = e.target.value;
           state.tablePage = 1;
           state.tableShowAll = false;
+          state.tableRangeStart = null;
+          state.tableRangeEnd = null;
           renderResults();
         });
         $search.addEventListener('input', (e) => {
@@ -4020,13 +4458,15 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
           state.search = e.target.value;
           state.tablePage = 1;
           state.tableShowAll = false;
+          state.tableRangeStart = null;
+          state.tableRangeEnd = null;
           renderResults();
         });
       }
       const $diff = shadow.getElementById('sel-diff');
-      if ($diff) $diff.onchange = (e) => { state.diffFilter = e.target.value; state.tablePage = 1; state.tableShowAll = false; renderResults(); };
+      if ($diff) $diff.onchange = (e) => { state.diffFilter = e.target.value; state.tablePage = 1; state.tableShowAll = false; state.tableRangeStart = null; state.tableRangeEnd = null; renderResults(); };
       const $sort = shadow.getElementById('sel-sort');
-      if ($sort) $sort.onchange = (e) => { state.sortBy = e.target.value; state.tablePage = 1; state.tableShowAll = false; renderResults(); };
+      if ($sort) $sort.onchange = (e) => { state.sortBy = e.target.value; state.tablePage = 1; state.tableShowAll = false; state.tableRangeStart = null; state.tableRangeEnd = null; renderResults(); };
       const $view = shadow.getElementById('btn-view');
       if ($view) {
         $view.onclick = () => {
@@ -4355,8 +4795,19 @@ if (window.top === window.self && ALLOWED_ORIGINS.includes(location.origin)) {
       render();
       if (state.rawRecords.length && (!state.ratingData || !state.ratingData.newRecords)) {
         await ensureDbAndRecalc(true);
-      } else if (state.ratingData && state.ratingData.newRecords) {
-        prewarmB50CoversIdle(state.ratingData, { allowThirdParty: state.loadThirdPartyCovers });
+      } else if (
+        state.ratingData &&
+        state.ratingData.newRecords &&
+        state.identityStatus !== 'needs_confirm' &&
+        state.identityStatus !== 'unknown' &&
+        state.identityStatus !== 'mismatch'
+      ) {
+        const opEpoch = getCacheEpoch();
+        prewarmB50CoversIdle(state.ratingData, {
+          allowThirdParty: state.loadThirdPartyCovers,
+          isThirdPartyAllowed: () => Boolean(state.loadThirdPartyCovers),
+          isGlobalEpochValid: () => isCurrentCacheEpoch(opEpoch),
+        });
       }
     }
 

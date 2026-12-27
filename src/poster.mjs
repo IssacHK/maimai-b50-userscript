@@ -220,7 +220,7 @@ export async function generateLevelBoardCanvas(
   onProgress,
   options = {}
 ) {
-  const { allowThirdPartyCovers = true, sameOrigin } = options;
+  const { allowThirdPartyCovers = true, sameOrigin, coverSession = null } = options;
   const pal = getPosterPalette(theme);
   const groups = boardData.groups || [];
   const st = boardData.stats || { all: 0 };
@@ -258,7 +258,9 @@ export async function generateLevelBoardCanvas(
   const imgMap = await loadImagesPool(entries, 12, onProgress, {
     allowThirdParty: allowThirdPartyCovers,
     sameOrigin,
+    session: coverSession,
   });
+  if (coverSession && !coverSession.canProceed()) return null;
 
   const canvas = document.createElement('canvas');
   canvas.width = W;
@@ -524,6 +526,7 @@ export async function generateB50PosterCanvas(
     getPlayCountFn = null,
     allowThirdPartyCovers = true,
     sameOrigin,
+    coverSession = null,
   } = options;
   const pal = getPosterPalette(theme);
   const b35 = (d.oldRecords || []).slice(0, d.oldTopCount);
@@ -564,7 +567,9 @@ export async function generateB50PosterCanvas(
   const imgMap = await loadImagesPool(entries, 12, onProgress, {
     allowThirdParty: allowThirdPartyCovers,
     sameOrigin,
+    session: coverSession,
   });
+  if (coverSession && !coverSession.canProceed()) return null;
 
   const canvas = document.createElement('canvas');
   canvas.width = W;
