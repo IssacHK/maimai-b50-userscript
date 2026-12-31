@@ -1,23 +1,23 @@
 {
   "schemaVersion": 1,
   "hashes": {
-    "songsIntl": "62d7edf0ae73315f",
-    "songsJp": "55f2775c8b1ab379",
-    "dxrMeta": "7526c3ab2f16655d",
-    "arcades": "c1b43f15f126f9b5"
+    "songsIntl": "f3740353f48e996a",
+    "songsJp": "af63b3e6c7c5a1f4",
+    "dxrMeta": "2868c557036c85fe",
+    "arcades": "5eb8e3b8db565a75"
   },
   "counts": {
     "songsIntl": 1800,
     "songsJp": 1800,
     "sheetsWithMeta": 7377,
     "songsWithAliases": 792,
-    "arcadeVenues": 4759
+    "arcadeVenues": 4760
   },
-  "rawUpstreamBytes": 10675910,
+  "rawUpstreamBytes": 10676304,
   "compiledBytes": {
     "songsIntl": 347009,
     "songsJp": 346861,
     "dxrMeta": 654265,
-    "arcades": 926031
+    "arcades": 926262
   }
 }
